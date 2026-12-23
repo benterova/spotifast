@@ -1921,7 +1921,7 @@ fn track_row_contents(
     // space, the scope's first for the row.
     let size = vec2(width, row_height);
     let (_, space) = ui.allocate_space(size);
-    let mut response = ui.interact(space, ids.next(), Sense::click_and_drag());
+    let mut response = ui.interact(space, ids.next(), crate::touch::row_sense(ui.ctx()));
     response.set_intrinsic_size(size);
     let rect = ui.layout().align_size_within_rect(size, response.rect);
     let rect = rect.translate(vec2(0.0, row.shift));
@@ -2634,7 +2634,7 @@ fn row_button_name(locale: Locale, msgid: &'static str) -> std::rc::Rc<str> {
 /// Whether the Like button `id` hides: off hover, unliked and without
 /// the focus.
 fn heart_hidden(ui: &Ui, look: &RowLook, saved: Option<bool>, id: egui::Id) -> bool {
-    !look.hovered && saved != Some(true) && !ui.memory(|memory| memory.has_focus(id))
+    !look.hovered && !crate::touch::active(ui.ctx()) && saved != Some(true) && !ui.memory(|memory| memory.has_focus(id))
 }
 
 /// The Like button's icon, colour, hover colour and name.
@@ -2730,6 +2730,7 @@ pub(crate) fn more_button_at(
 /// could leave the row and close it before anything was clicked.
 fn more_hidden(ui: &Ui, look: &RowLook, menu_id: egui::Id, id: egui::Id) -> bool {
     !look.hovered
+        && !crate::touch::active(ui.ctx())
         && !egui::Popup::is_id_open(ui.ctx(), menu_id)
         && !ui.memory(|memory| memory.has_focus(id))
 }
@@ -2763,19 +2764,26 @@ pub(crate) fn row_clicks(
     let mut pick = None;
     let unavailable = look.unavailable;
     let accessible_click = response.clicked() && response.interact_pointer_pos().is_none();
-    if ui.is_enabled() && (response.double_clicked() || accessible_click) && !unavailable {
+    if ui.is_enabled() && ((response.double_clicked() && !crate::touch::active(ui.ctx())) || accessible_click)
+        && !unavailable
+    {
         app.actions.push(Action::PlayFromRow {
             context: row.context.clone(),
             uri: row.item.uri().to_string(),
             index: row.index as u32,
         });
-    } else if ui.is_enabled() && response.clicked() {
+    } else if ui.is_enabled()
+        && response.clicked()
+        && !(response.double_clicked() && crate::touch::active(ui.ctx()))
+    {
         let on_control = control.is_some_and(|control_rect| {
             response
                 .interact_pointer_pos()
                 .is_some_and(|pos| control_rect.contains(pos))
         });
-        if on_control && !unavailable {
+        // One tap plays, except while several songs are picked. The second tap of a quick pair does nothing more.
+        let tapped = crate::touch::active(ui.ctx()) && row.picked_songs.len() < 2;
+        if (on_control || tapped) && !unavailable {
             if look.is_current {
                 app.actions.push(Action::TogglePlay);
             } else {
@@ -2785,7 +2793,7 @@ pub(crate) fn row_clicks(
                     index: row.index as u32,
                 });
             }
-        } else if !on_control {
+        } else if !on_control && !tapped {
             // The body of the row, which plays nothing on a single click.
             response.request_focus();
             let modifiers = ui.input(|input| input.modifiers);
@@ -3137,7 +3145,7 @@ pub fn card(
         ui.painter()
             .galley(subtitle_pos, subtitle_galley, palette.secondary);
 
-        if playable && hovered {
+        if playable && (hovered || crate::touch::active(ui.ctx())) {
             let button_rect = Rect::from_center_size(
                 pos2(image_rect.right() - 26.0, image_rect.bottom() - 26.0),
                 Vec2::splat(44.0),
@@ -3438,7 +3446,9 @@ pub fn thin_slider_at(
     rect: Rect,
     wheel_step: Option<f32>,
 ) -> SliderEvent {
-    let response = ui.interact(rect, id, Sense::click_and_drag());
+    // A finger needs more room than the thin line.
+    let reach = if crate::touch::active(ui.ctx()) { 12.0 } else { 0.0 };
+    let response = ui.interact(rect.expand2(vec2(0.0, reach)), id, Sense::click_and_drag());
     let dragging_value = ui.data(|data| data.get_temp::<f32>(id));
     let pointer_value = response
         .interact_pointer_pos()

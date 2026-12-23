@@ -237,7 +237,7 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                             Some(app.backend.art()),
                         );
                     }
-                    let play_room = if hovered && uri.is_some() { 52.0 } else { 12.0 };
+                    let play_room = if (hovered || crate::touch::active(ui.ctx())) && uri.is_some() { 52.0 } else { 12.0 };
                     let text_rect = Rect::from_min_max(
                         pos2(cover.right() + 12.0, rect.top()),
                         pos2(rect.right() - play_room, rect.bottom()),
@@ -251,7 +251,9 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                         theme::bold(14.5),
                         palette.text,
                     );
-                    if hovered && let Some(uri) = uri {
+                    if (hovered || crate::touch::active(ui.ctx()))
+                        && let Some(uri) = uri
+                    {
                         let context_here =
                             app.playing_context_uri().as_deref() == Some(uri.as_str());
                         let playing_here = context_here && app.believed_playing();

@@ -397,7 +397,9 @@ fn top_result(
                 );
             }
         }
-        if hovered && let Some(uri) = &play_uri {
+        if (hovered || crate::touch::active(ui.ctx()))
+            && let Some(uri) = &play_uri
+        {
             let button = Rect::from_center_size(
                 pos2(rect.right() - 44.0, rect.bottom() - 44.0),
                 Vec2::splat(48.0),

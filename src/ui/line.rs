@@ -118,7 +118,9 @@ impl<'u> Line<'u> {
 
     /// Single-line text that acts like a link, as [`theme::link`] draws it.
     pub(crate) fn link(&mut self, text: &str, font: FontId, color: Color32) -> Response {
-        let response = self.label(text, font, color, Some(Sense::click()));
+        // Under a finger the whole row is the target: the row's menu leads to the artist and the album.
+        let sense = if crate::touch::active(self.ui.ctx()) { Sense::hover() } else { Sense::click() };
+        let response = self.label(text, font, color, Some(sense));
         let ui = &*self.ui;
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), text));
         theme::focus_ring(ui, &response);

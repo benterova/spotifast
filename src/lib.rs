@@ -63,6 +63,7 @@ pub mod theme;
 pub mod thumbbar;
 pub mod ui;
 pub mod updates;
+pub mod touch;
 pub mod util;
 pub mod vis;
 pub mod winamp;

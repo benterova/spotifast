@@ -1823,8 +1823,8 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             .app_selection(true)
             // A row drags its song, or the picked songs, as `DragTrack`
             // (`row_drag_payload`); the drops are the page's own.
-            .drag_rows(true)
-            .reorder_columns(true)
+            .drag_rows(!crate::touch::active(ui.ctx()))
+            .reorder_columns(!crate::touch::active(ui.ctx()))
             .style(&style);
         if let Some(row) = arrowed {
             song_table = song_table.scroll_to_row(row, None);

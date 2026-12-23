@@ -67,8 +67,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // Its empty space is the visualizer's control, as Winamp's
             // visualizer was: a click moves to the next mode. The controls
             // drawn after it take their own clicks.
-            let empty =
-                (app.settings.player_bar_vis_click && app.visualizers_available()).then(|| {
+            // Not under a finger: a tap beside a button would leave an animation running that nobody asked for.
+            let empty = (app.settings.player_bar_vis_click
+                && app.visualizers_available()
+                && !crate::touch::active(ui.ctx()))
+                .then(|| {
                     ui.interact(
                         behind,
                         ui.scope_id().with("player-bar-visualizer"),

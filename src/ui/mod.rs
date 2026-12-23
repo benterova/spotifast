@@ -96,7 +96,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
     } else {
-        if app.settings.sidebar_visible {
+        let right_panel = app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel;
+        if app.settings.sidebar_visible
+            && !sidebar_steps_aside(crate::touch::active(ctx), ui.available_width(), right_panel)
+        {
             sidebar::show(app, ui);
         }
         if app.show_queue_panel {
@@ -118,6 +121,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
     caption_buttons(ui, &app.palette, app.locale);
     fastframe_titlebar::resize(ui);
+}
+
+/// Whether the library makes room for the queue, the lyrics or the friends: on a tablet held
+/// upright the page would be squeezed between two panels. It comes back when the panel closes.
+fn sidebar_steps_aside(touch: bool, width: f32, right_panel: bool) -> bool {
+    touch && right_panel && width < 1000.0
 }
 
 /// The main window's narrowest width with these panels open: their least
@@ -151,7 +160,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     let panels = app.lyrics_fullscreen.is_none();
     let width = main_min_width(
         topbar::least_width(ctx),
-        panels && app.settings.sidebar_visible,
+        panels && app.settings.sidebar_visible && !crate::touch::active(ctx),
         panels && (app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel),
     )
     .round();
@@ -979,5 +988,16 @@ mod tests {
             assert!(top.color.a() > 0);
             assert_eq!((top.color.r(), top.color.g(), top.color.b()), (0, 0, 0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tablet_tests {
+    #[test]
+    fn library_steps_aside_only_for_a_panel_on_a_narrow_touch_screen() {
+        assert!(super::sidebar_steps_aside(true, 800.0, true));
+        assert!(!super::sidebar_steps_aside(true, 800.0, false));
+        assert!(!super::sidebar_steps_aside(true, 1280.0, true));
+        assert!(!super::sidebar_steps_aside(false, 800.0, true));
     }
 }

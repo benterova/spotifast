@@ -1404,6 +1404,7 @@ impl Shell {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        spotifast::touch::note(ui.ctx());
         let app = &mut *self.app;
         app.frame_ui(ui);
         if let Some(receipt) = app.update_receipt.take() {
@@ -1537,8 +1538,9 @@ impl eframe::App for Shell {
         false
     }
 
-    #[cfg(feature = "demo")]
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        spotifast::touch::announce(ctx, raw_input);
+        #[cfg(feature = "demo")]
         if let Some(drag) = self.drag.as_mut() {
             // The script owns the pointer: drop whatever the real one did.
             raw_input.events.retain(|event| {

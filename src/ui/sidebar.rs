@@ -77,6 +77,10 @@ fn cover_play_button(
     parent: &egui::Response,
     current_context: bool,
 ) -> bool {
+    // A finger that taps the cover means the row: it opens the playlist.
+    if crate::touch::active(ui.ctx()) {
+        return false;
+    }
     let Some(uri) = entry_play_uri(app, entry) else {
         return false;
     };
@@ -184,7 +188,7 @@ fn grid_play_button(
     button.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.clone())
     });
-    if parent.hovered() || playing_here || button.has_focus() {
+    if parent.hovered() || playing_here || button.has_focus() || crate::touch::active(ui.ctx()) {
         let fill = if button.hovered() {
             app.palette.accent_hover
         } else {
@@ -1465,7 +1469,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     entry.liked,
                     entry.folder.as_ref().map(|(id, _, _)| id),
                 ));
-                let response = ui.interact(rect, id, Sense::click_and_drag());
+                let response = ui.interact(rect, id, crate::touch::row_sense(ui.ctx()));
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::Role::Button,
@@ -1832,7 +1836,7 @@ fn library_grid(
                         let droppable = entry.liked || entry.editable;
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(layout.card_width, layout.card_height),
-                            Sense::click_and_drag(),
+                            crate::touch::row_sense(ui.ctx()),
                         );
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(

@@ -692,6 +692,9 @@ pub struct App {
     /// The song Soloist is being handed back after a restart. Spotify can
     /// refuse that; the remembered song then starts there instead.
     soloist_handback: bool,
+    /// Soloist was chosen while the music was paused and could not be handed the song: Play starts the
+    /// remembered one there.
+    soloist_start_on_play: bool,
     /// Local playback is authorized and the engine is connected.
     pub local_ready: bool,
     local_history: crate::player::LocalHistory,
@@ -1585,6 +1588,7 @@ impl App {
             transferring_to: None,
             switch_retry: None,
             soloist_handback: false,
+            soloist_start_on_play: false,
             local_ready: false,
             local_history: Default::default(),
             previous_step: None,
@@ -6740,15 +6744,10 @@ impl App {
     /// player bar only ever draws the small cover, so on a miss the full-size
     /// artwork is fetched here -- the one request the controls add.
     ///
-    /// MPRIS passes `art_url` to the desktop, which fetches whatever it
-    /// wants: Linux needs no file and downloads nothing extra. A local
-    /// file's cover has no URL the desktop can fetch, so every platform
-    /// gets the copy the art loader keeps of it.
+    /// The tablet's home screen, panel and lock screen show files only, so
+    /// Linux gets the file as well.
     fn media_art_file(&mut self, ctx: &egui::Context, url: &str) -> Option<PathBuf> {
         let local = url.starts_with(crate::local_tags::ART_SCHEME);
-        if cfg!(target_os = "linux") && !local {
-            return None;
-        }
         if let Some((known, file)) = &self.media_art
             && known == url
         {
@@ -11319,6 +11318,19 @@ impl App {
                 }
             }
             ApiResponse::Transferred { device_id, result } => match result {
+                // Paused music has nothing to start yet: the device is chosen, and Play starts the song on it.
+                Err(crate::api::ApiError::Status { .. })
+                    if self.soloist_handback
+                        && self.switch_retry == Some(false)
+                        && self.transferring_to.as_ref() == Some(&device_id)
+                        && self.targets_own_soloist()
+                        && self.resume_track.is_some() =>
+                {
+                    self.soloist_handback = false;
+                    self.transferring_to = None;
+                    self.show_devices = false;
+                    self.soloist_start_on_play = true;
+                }
                 // Soloist cannot carry on a plain list it no longer knows:
                 // Spotify answers with a server error. The song and what it
                 // plays from are remembered here, so start those (#1585).
@@ -11329,6 +11341,7 @@ impl App {
                         && self.resume_last() =>
                 {
                     self.transferring_to = None;
+                    self.show_devices = false;
                 }
                 Ok(()) => {
                     self.soloist_handback = false;
@@ -12989,6 +13002,12 @@ impl App {
         // A press now replaces a play waiting for the device list.
         self.drop_held_requests();
         self.soloist_handback = false;
+        if std::mem::take(&mut self.soloist_start_on_play)
+            && self.targets_own_soloist()
+            && self.resume_last()
+        {
+            return;
+        }
         let playing = self.now_playing().map(|now| now.playing);
         match self.target() {
             Target::Local => {
@@ -13555,7 +13574,14 @@ impl App {
             return;
         }
         let play = self.now_playing().is_some_and(|now| now.playing);
+        // Spotify often cannot move a song from another device to Soloist and answers with a server error.
+        // Remember what plays there now, so that it can start here instead.
+        let own_soloist = self.soloist_device_id.as_deref() == Some(device_id.as_str());
+        if own_soloist {
+            self.save_session();
+        }
         self.transfer_remote(device_id, play);
+        self.soloist_handback = own_soloist;
     }
 
     /// Only follow a change away from the selected device. A running
@@ -13750,6 +13776,7 @@ impl App {
         self.transfer_started = Some(Instant::now());
         self.drop_held_play();
         self.soloist_handback = false;
+        self.soloist_start_on_play = false;
         self.selected_device = Some(device_id.clone());
         self.transferring_to = Some(device_id.clone());
         self.switch_retry = Some(play);
@@ -29556,6 +29583,60 @@ mod tests {
                 assert!(play.position_ms >= 42_000);
                 assert!(app.toasts.is_empty(), "nothing went wrong to hear of");
             }
+            app.backend.shutdown();
+        }
+    }
+
+    /// Choosing Soloist while another device plays: when Spotify refuses the switch, the song of that device
+    /// starts here where it was, at once or, if it was paused, when Play is pressed. No error is shown.
+    #[test]
+    fn choosing_soloist_never_ends_in_a_server_error() {
+        for playing in [true, false] {
+            let (ctx, mut app) = listening_on_soloist("soloist-chosen");
+            app.soloist_device_id = Some("own".into());
+            app.selected_device = Some("desktop".into());
+            app.resume_context = Some("spotify:playlist:old".into());
+            app.resume_track = Some("spotify:track:old".into());
+            app.remote = Some(RemoteSnapshot {
+                state: PlaybackState {
+                    device: Some(Device {
+                        id: Some("desktop".into()),
+                        ..Default::default()
+                    }),
+                    is_playing: playing,
+                    progress_ms: Some(42_000),
+                    item: Some(PlayableItem::Track(Track {
+                        id: Some("new".into()),
+                        uri: "spotify:track:new".into(),
+                        duration_ms: 200_000,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                received_at: Instant::now(),
+            });
+            app.refresh_frame_now();
+            app.backend.take_remote_play_requests();
+            app.apply(Action::Transfer("own".into()), &ctx);
+            app.handle_api(ApiResponse::Transferred {
+                device_id: "own".into(),
+                result: Err(crate::api::ApiError::Status {
+                    status: 500,
+                    message: "Server error.".into(),
+                }),
+            });
+            assert!(app.toasts.is_empty(), "playing {playing}: nothing to report");
+            assert!(app.transferring_to.is_none());
+            if !playing {
+                assert!(app.backend.take_remote_play_requests().is_empty());
+                app.apply(Action::TogglePlay, &ctx);
+            }
+            let sent = app.backend.take_remote_play_requests();
+            assert_eq!(sent.len(), 1, "playing {playing}");
+            let play = sent_play(&sent[0]);
+            assert!(play.position_ms >= 42_000);
+            assert!(format!("{play:?}").contains("spotify:track:new"), "{play:?}");
+            assert!(!format!("{play:?}").contains("old"), "{play:?}");
             app.backend.shutdown();
         }
     }
