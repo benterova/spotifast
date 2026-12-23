@@ -51,6 +51,10 @@ const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 /// How long an answer about another device is believed. Longer than
 /// `REMOTE_POLL_PUSHED` with room for a slow answer, or a song playing
 /// there would vanish for a moment before each regular poll.
+/// After a switch Spotify still reports the old device, or music that stands still, for some seconds. The state is read
+/// this often until the chosen device reports what was asked of it, at most for [`SWITCH_SETTLE`].
+const SWITCH_POLL: Duration = Duration::from_secs(2);
+const SWITCH_SETTLE: Duration = Duration::from_secs(24);
 const REMOTE_FRESH: Duration = Duration::from_secs(90);
 /// How often the open Friend activity panel asks for news.
 const FRIENDS_POLL: Duration = Duration::from_secs(15);
@@ -695,6 +699,8 @@ pub struct App {
     /// A device chosen while the music was paused, which could not be handed the song: Play starts the
     /// remembered one there.
     start_on_play: Option<String>,
+    /// The device playback was just moved to, whether it should play, and since when. Until it reports so.
+    settling: Option<(String, bool, Instant)>,
     /// Local playback is authorized and the engine is connected.
     pub local_ready: bool,
     local_history: crate::player::LocalHistory,
@@ -1589,6 +1595,7 @@ impl App {
             switch_retry: None,
             soloist_handback: false,
             start_on_play: None,
+            settling: None,
             local_ready: false,
             local_history: Default::default(),
             previous_step: None,
@@ -9673,7 +9680,23 @@ impl App {
                             known.is_active = true;
                             known.volume_percent = device.volume_percent;
                         }
-                        if let Some((wanted, _)) = self.optimistic_playing
+                        if let Some((device, play, since)) = &self.settling
+                            && (since.elapsed() >= SWITCH_SETTLE
+                                || self.remote.as_ref().is_some_and(|remote| {
+                                    remote.state.is_playing == *play
+                                        && remote
+                                            .state
+                                            .device
+                                            .as_ref()
+                                            .and_then(|device| device.id.as_ref())
+                                            == Some(device)
+                                }))
+                        {
+                            self.settling = None;
+                        }
+                        // What the old device still reports does not end the wait for the new one.
+                        if self.settling.is_none()
+                            && let Some((wanted, _)) = self.optimistic_playing
                             && self
                                 .remote
                                 .as_ref()
@@ -11344,6 +11367,7 @@ impl App {
                     self.show_devices = false;
                     if play {
                         self.resume_last();
+                        self.settle_on(device_id, true);
                     } else {
                         self.start_on_play = Some(device_id);
                     }
@@ -11361,8 +11385,9 @@ impl App {
                     // A late answer must not undo a choice made since.
                     if self.transferring_to.as_ref() == Some(&device_id) {
                         self.transferring_to = None;
-                        self.selected_device = Some(device_id);
+                        self.selected_device = Some(device_id.clone());
                         self.show_devices = false;
+                        self.settle_on(device_id, self.switch_retry != Some(false));
                     }
                     self.remote_command_at = Some(Instant::now());
                     self.poll_remote_soon();
@@ -13005,6 +13030,7 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        self.settling = None;
         // A press now replaces a play waiting for the device list.
         self.drop_held_requests();
         self.soloist_handback = false;
@@ -13588,6 +13614,14 @@ impl App {
         self.soloist_handback = true;
     }
 
+    /// Playback was moved to a device: show it as asked and look until the device says so itself.
+    fn settle_on(&mut self, device: String, play: bool) {
+        let now = Instant::now();
+        self.optimistic_playing = Some((play, now));
+        self.settling = Some((device, play, now));
+        self.poll_remote_soon();
+    }
+
     fn targets_device(&self, id: &str) -> bool {
         matches!(self.target(), Target::Remote(Some(target)) if target == id)
     }
@@ -13787,6 +13821,7 @@ impl App {
         self.drop_held_play();
         self.soloist_handback = false;
         self.start_on_play = None;
+        self.settling = None;
         self.selected_device = Some(device_id.clone());
         self.transferring_to = Some(device_id.clone());
         self.switch_retry = Some(play);
@@ -17596,6 +17631,13 @@ impl App {
     /// pushes other devices' changes, except within `REMOTE_COMMAND_WINDOW`
     /// of a command or a switch to another device.
     fn regular_poll_interval(&self) -> Duration {
+        if self
+            .settling
+            .as_ref()
+            .is_some_and(|(_, _, since)| since.elapsed() < SWITCH_SETTLE)
+        {
+            return SWITCH_POLL;
+        }
         let floor = if self
             .remote_command_at
             .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
@@ -29659,6 +29701,44 @@ mod tests {
                 app.backend.shutdown();
             }
         }
+    }
+
+    /// After a switch Spotify reports the old device or a pause for a while. The bar shows the music playing, and the
+    /// state is read often until the new device reports it, not once and then a minute later.
+    #[test]
+    fn a_switch_is_watched_until_the_new_device_plays() {
+        let (ctx, mut app) = listening_on_soloist("switch-settles");
+        app.local_ready = true;
+        app.remote = Some(RemoteSnapshot {
+            state: song_on("own", "a", true),
+            received_at: Instant::now(),
+        });
+        app.selected_device = Some("own".into());
+        app.refresh_frame_now();
+        app.apply(Action::Transfer("desktop".into()), &ctx);
+        app.handle_api(ApiResponse::Transferred {
+            device_id: "desktop".into(),
+            result: Ok(()),
+        });
+        let mut answer = |app: &mut App, state| {
+            app.remote_poll_seq += 1;
+            app.remote_poll_pending = true;
+            app.handle_api(ApiResponse::PlaybackState {
+                seq: app.remote_poll_seq,
+                result: Ok(Some(state)),
+            });
+            app.refresh_frame_now();
+        };
+        for state in [song_on("own", "a", true), song_on("desktop", "a", false)] {
+            answer(&mut app, state);
+            assert!(app.now_playing().unwrap().playing, "still shown as playing");
+            assert_eq!(app.regular_poll_interval(), SWITCH_POLL);
+        }
+        answer(&mut app, song_on("desktop", "a", true));
+        assert!(app.settling.is_none() && app.optimistic_playing.is_none());
+        assert!(app.now_playing().unwrap().playing);
+        assert!(app.regular_poll_interval() > SWITCH_POLL, "back to the usual pace");
+        app.backend.shutdown();
     }
 
     /// Soloist is only the default until something is chosen: music found playing on another device keeps
