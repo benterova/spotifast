@@ -42,7 +42,8 @@ pub fn announce(ctx: &Context, input: &mut egui::RawInput) {
 
 /// Whether the last input came from a finger.
 pub fn active(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp(id())).unwrap_or(true)
+    // The tests written for a mouse start as a mouse; the ones for a finger say so.
+    ctx.data(|data| data.get_temp(id())).unwrap_or(!cfg!(test))
 }
 
 /// What a row or a card senses. A mouse can drag it; under a finger the drag scrolls the list.
@@ -75,6 +76,7 @@ mod tests {
     #[test]
     fn the_newest_input_decides() {
         let ctx = Context::default();
+        ctx.data_mut(|data| data.insert_temp(id(), true));
         assert!(active(&ctx), "a finger until a mouse moves");
         assert!(!row_sense(&ctx).senses_drag());
         pass(&ctx, vec![Event::PointerMoved(egui::pos2(5.0, 5.0))]);
