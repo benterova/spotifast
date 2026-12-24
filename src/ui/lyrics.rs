@@ -710,24 +710,24 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
     let mark = crate::touch::swipe::mark(ui);
     let opacity = ui.opacity();
     ui.multiply_opacity(swiped.opacity());
-    ui.painter().add(
-        egui::epaint::Shadow {
-            offset: [0, 18],
-            blur: 48,
-            spread: 0,
-            color: Color32::from_black_alpha(140),
-        }
-        .as_shape(cover, radius),
-    );
-    widgets::playing_cover(
-        ui,
-        &theme::Palette::dark(),
-        app.backend.art(),
-        "fullscreen-lyrics",
-        now.art_url.as_deref().or(now.art_small.as_deref()),
-        cover,
-        radius,
-    );
+    let url = now.art_url.as_deref().or(now.art_small.as_deref());
+    // While the player comes or goes, its cover is on its way between here and the bar.
+    let flying = super::sheet::large_cover(ui.ctx(), cover, url);
+    super::sheet::cover_shadow(ui, cover, radius, !flying);
+    let shown = if flying {
+        String::new()
+    } else {
+        widgets::playing_cover(
+            ui,
+            &theme::Palette::dark(),
+            app.backend.art(),
+            "fullscreen-lyrics",
+            url,
+            cover,
+            radius,
+        )
+    };
+    let text_mark = crate::touch::swipe::mark(ui);
     let art = now.art_url.is_some() || now.art_small.is_some();
     cover_opens_immersive(app, ui, cover, art);
     let words = Rect::from_min_max(pos2(column.left(), cover.bottom() + 18.0), column.max);
@@ -756,6 +756,11 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
     ui.set_opacity(opacity);
     if swiped.by != 0.0 {
         crate::touch::swipe::moved(ui, ui.clip_rect(), mark, vec2(swiped.by, 0.0));
+    }
+    // Words that arrive move the cover aside.
+    super::swap::settle(ui, id.with("place"), mark, cover, ui.ctx().viewport_rect().size(), flying);
+    if !flying {
+        super::swap::finish(ui, id, &shown, &now.uri, [mark, text_mark], ui.clip_rect(), swiped.by, 120.0);
     }
 }
 

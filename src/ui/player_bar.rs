@@ -133,12 +133,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let mark = swipe::mark(ui);
             let opacity = ui.opacity();
             ui.multiply_opacity(swiped.opacity());
-            now_playing_block(app, ui, left, now.as_ref());
+            let (cover, words) = now_playing_block(app, ui, left, now.as_ref());
             ui.set_opacity(opacity);
+            let within = left.expand2(vec2(16.0, 0.0)).intersect(ui.clip_rect());
             if swiped.by != 0.0 {
-                let within = left.expand2(vec2(16.0, 0.0)).intersect(ui.clip_rect());
                 swipe::moved(ui, within, mark, vec2(swiped.by, 0.0));
             }
+            // The cover may come later than the words. The last drawn goes first, for what it adds is drawn after it.
+            let id = egui::Id::unique("player-bar-swipe");
+            let song = now.as_ref().map_or("", |now| now.uri.as_str());
+            super::swap::finish(ui, id, &cover, song, [mark, words], within, swiped.by, 70.0);
 
             transport(app, ui, now.as_ref(), center, whole, swiped.skip.or(armed(ui.ctx())));
 
@@ -240,12 +244,13 @@ pub(crate) fn swipe_track(
                 swipe::Skip::Next => Action::Next,
                 swipe::Skip::Previous => Action::Previous,
             });
-            // The song that comes arrives from the other side.
-            swipe::let_spring(ctx, id, -by.signum() * 90.0, None);
-            Swiped { by: -by.signum() * 90.0, skip: None }
+            // The song goes on from here once the next one is there, and comes back if there is none.
+            super::swap::asked(ctx, skip);
+            swipe::let_spring(ctx, id, by, finger.speed.x, None);
+            Swiped { by, skip: None }
         }
         None => {
-            swipe::let_spring(ctx, id, by, None);
+            swipe::let_spring(ctx, id, by, finger.speed.x, None);
             Swiped { by, skip: None }
         }
     }
@@ -548,7 +553,13 @@ fn eased_fill(ctx: &egui::Context, panel: Color32, tint: Option<Color32>) -> Col
     }
 }
 
-fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option<&NowPlaying>) {
+/// Returns whose cover it shows, and where the words after it begin.
+fn now_playing_block(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    region: Rect,
+    now: Option<&NowPlaying>,
+) -> (String, egui::layers::ShapeIdx) {
     let palette = app.palette;
     let cy = region.center().y;
     let touch = crate::touch::active(ui.ctx());
@@ -563,6 +574,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
 
     let Some(now) = now else {
         super::widgets::paint_cover(ui, &palette, None, cover_rect, 6.0, Icon::Music, None);
+        let words = swipe::mark(ui);
         let text_left = cover_rect.right() + 12.0;
         let text_rect = Rect::from_min_size(
             pos2(text_left, cy - 17.0),
@@ -586,10 +598,11 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             theme::regular(12.0),
             palette.dim,
         );
-        return;
+        return (String::new(), words);
     };
 
-    super::widgets::playing_cover(
+    super::sheet::small_cover(ui.ctx(), cover_rect);
+    let shown = super::widgets::playing_cover(
         ui,
         &palette,
         app.backend.art(),
@@ -598,6 +611,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         cover_rect,
         6.0,
     );
+    let words = swipe::mark(ui);
     let song = app.now_playing_item();
     // Under a finger a drag is a swipe of the bar.
     let drag_sense = if touch {
@@ -628,7 +642,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let offer_expand = !touch && art_available && !app.settings.art_expanded && app.settings.sidebar_visible;
     let over_expand = offer_expand && ui.rect_contains_pointer(expand_rect);
     if cover_response.clicked() && touch {
-        super::sheet::open(app, ui.ctx());
+        super::sheet::toggle(app, ui.ctx(), true);
     } else if cover_response.clicked() && !over_expand {
         if let Some(id) = &now.album_id {
             app.actions.push(Action::Open(Page::Album(id.clone())));
@@ -865,6 +879,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             }
         }
     }
+    (shown, words)
 }
 
 /// The transport's button widths: icon buttons occupy icon size + 12; the
@@ -984,6 +999,7 @@ fn transport(
     )
     .clicked()
     {
+        super::swap::asked(ui.ctx(), swipe::Skip::Previous);
         app.actions.push(Action::Previous);
     }
 
@@ -1041,6 +1057,7 @@ fn transport(
     )
     .clicked()
     {
+        super::swap::asked(ui.ctx(), swipe::Skip::Next);
         app.actions.push(Action::Next);
     }
 
