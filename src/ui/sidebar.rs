@@ -6,6 +6,7 @@ use crate::api::models::pick_image;
 use crate::app::App;
 use crate::i18n::{Locale, gettext};
 use crate::model::{Action, Dialog, DragEntry, DragTrack, Loadable, Page};
+use crate::motion::rows::{self, Rows};
 use crate::settings::{LIKED_SONGS_KEY, LibraryShelf as Filter, LibrarySort};
 use crate::theme::{self, Icon, Palette};
 
@@ -1446,8 +1447,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 (((pos.y - list_top) / row_height).round().max(0.0) as usize).min(entries.len())
             });
             let art = app.backend.art().clone();
+            // A list that changes its order, or a folder that opens, moves the rows.
+            let mut gliding = Rows::new(ui, ui.scope_id(), pos2(0.0, list_top), entries.len());
             super::widgets::virtual_rows(ui, entries.len(), row_height, |ui, index| {
                 let entry = &entries[index];
+                if let Some(gliding) = &mut gliding {
+                    gliding.row(ui, rows::key(entry.ordering_key()), ui.cursor().top());
+                }
                 if !app.settings.sidebar_compact
                     && let Some(image) = &entry.image
                 {
@@ -1608,7 +1614,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                         );
                         if entry.liked {
                             liked_cover(ui, cover_rect, 6.0);
-                        } else {
+                        } else if !super::stage::card_cover(
+                            ui.ctx(),
+                            entry.image.as_deref(),
+                            cover_rect,
+                            if entry.round { 22.0 } else { 6.0 },
+                            response.clicked() && !cover_took_click,
+                        ) {
                             super::widgets::paint_cover(
                                 ui,
                                 &palette,
@@ -1689,6 +1701,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                     true,
                 );
             });
+            if let Some(gliding) = gliding {
+                gliding.end(ui);
+            }
             if let Some(slot) = reorder_slot {
                 // A line in the gap the rows opened, so the eye lands
                 // where the row will.
@@ -1886,7 +1901,13 @@ fn library_grid(
                                             Vec2::splat(layout.card_width * 0.3),
                                         ),
                                     );
-                            } else {
+                            } else if !super::stage::card_cover(
+                                ui.ctx(),
+                                entry.grid_image.as_deref().or(entry.image.as_deref()),
+                                cover_rect,
+                                if entry.round { layout.card_width / 2.0 } else { 6.0 },
+                                response.clicked() && !cover_took_click,
+                            ) {
                                 super::widgets::paint_cover(
                                     ui,
                                     &palette,

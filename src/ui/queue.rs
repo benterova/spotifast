@@ -8,6 +8,7 @@ use crate::api::models::PlayableItem;
 use crate::app::App;
 use crate::i18n::{Locale, gettext};
 use crate::model::{Action, DragTrack, Loadable, QueueTab, RowContext};
+use crate::motion::rows::{self, Rows};
 use crate::theme::{self, Icon};
 
 use super::widgets::{self, TrackRow};
@@ -354,7 +355,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     match &app.queue {
         Loadable::Loaded(_) => {}
         Loadable::Loading | Loadable::NotLoaded => {
-            widgets::loading_row(ui, &palette, app.locale);
+            widgets::skeleton_rows(ui, &palette, app.locale, 8);
             return;
         }
         Loadable::Failed(error) => {
@@ -363,6 +364,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             return;
         }
     };
+    let queue_len = app.queue.get().map(|queue| queue.queue.len()).unwrap_or(0);
+    let mut gliding = Rows::new(ui, ui.scope_id(), ui.min_rect().min, queue_len);
     let now = app.now_playing();
     // Prefer the player's current track because the Web API can lag after a
     // skip.
@@ -410,6 +413,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         );
         ui.add_space(4.0);
         let context = RowContext::Uris(Arc::from([current.uri().to_string()]));
+        // The first of the queue comes up here when its turn comes.
+        if let Some(rows) = &mut gliding {
+            rows.row(ui, rows::key(current.uri()), ui.cursor().top());
+        }
         widgets::track_row(
             ui,
             app,
@@ -433,6 +440,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 position: None,
             },
         );
+        if let Some(rows) = &mut gliding {
+            rows.stop(ui);
+        }
         ui.add_space(SECTION_GAP);
     }
     if queue_is_empty(app) {
@@ -458,12 +468,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     } else {
         theme::ROW_HEIGHT
     };
-    let queue_len = app.queue.get().map(|queue| queue.queue.len()).unwrap_or(0);
     // The user's own songs get their own section on top; the playing
     // context's rows follow under the usual heading. One numbering runs
     // through both, because that is the order things play.
     let queued_len = app.queued_rows_len().min(queue_len);
     if queued_len > 0 {
+        glide_heading(ui, &mut gliding, "playing next");
         // The trash sits with the songs it removes: only this section is
         // the user's to clear, the context below plays itself.
         ui.horizontal(|ui| {
@@ -525,6 +535,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 },
                 crate::motion::seconds(ui.ctx(), 0.12),
             );
+            glide_row(app, ui, &mut gliding, index);
             queue_row(app, ui, index, compact, shift);
             ui.allocate_space(egui::vec2(width, gap));
         });
@@ -557,6 +568,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                             && slot != from
                             && slot != from + 1
                         {
+                            if let Some(finger) = ui.ctx().pointer_latest_pos() {
+                                rows::dropped(ui.ctx(), rows::key(uri), finger.y - row_height / 2.0);
+                            }
                             app.actions.push(Action::MoveInQueue { from, to: slot });
                         }
                     }
@@ -575,6 +589,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // row on it belongs to Next up, which plays from the context and is never
     // rewritten. The player bar's Queue button still takes the drop.
     if queue_len > queued_len {
+        glide_heading(ui, &mut gliding, "next up");
         theme::text(
             ui,
             gettext(
@@ -589,8 +604,28 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         let unqueued = queue_len - queued_len;
         warm_queue_covers(ui, app, queued_len, unqueued, row_height, compact);
         widgets::virtual_rows(ui, queue_len - queued_len, row_height, |ui, index| {
+            glide_row(app, ui, &mut gliding, queued_len + index);
             queue_row(app, ui, queued_len + index, compact, 0.0);
         });
+    }
+    if let Some(rows) = gliding {
+        rows.end(ui);
+    }
+    super::stage::old_rows(ui);
+}
+
+/// What is drawn next is the song at `index` in the queue, which glides to its place when that changes.
+fn glide_row(app: &App, ui: &egui::Ui, rows: &mut Option<Rows>, index: usize) {
+    let song = app.queue.get().and_then(|queue| queue.queue.get(index));
+    if let (Some(rows), Some(song)) = (rows, song) {
+        rows.row(ui, rows::key(song.uri()), ui.cursor().top());
+    }
+}
+
+/// What is drawn next is a heading, which makes room as the songs do.
+fn glide_heading(ui: &egui::Ui, rows: &mut Option<Rows>, name: &str) {
+    if let Some(rows) = rows {
+        rows.row(ui, rows::key(name), ui.cursor().top());
     }
 }
 

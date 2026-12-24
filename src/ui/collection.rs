@@ -13,6 +13,7 @@ use crate::model::{
     Action, Dialog, DragTrack, Loadable, Page, PagedList, RowContext, RowPick, SortColumn,
     TableItem, TableRowsCache, TableSort, TopPeriod,
 };
+use crate::motion::rows::{self, Rows};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
 use fastframe_ui::UiExt as _;
@@ -139,10 +140,18 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
             }
         }
         let radius = if hero.round { cover_size / 2.0 } else { 6.0 };
+        let from = crate::touch::swipe::mark(ui);
+        // A cover on its way here brings its shadow only as it lands.
+        let arriving = (!hero.liked)
+            .then(|| super::stage::hero_cover(ui.ctx(), hero.images.image, rect, radius))
+            .flatten();
+        let opacity = ui.opacity();
+        ui.multiply_opacity(arriving.map_or(1.0, |at| at.powi(4)));
         widgets::paint_shadow(ui, &palette, rect, radius);
+        ui.set_opacity(opacity);
         if hero.liked {
             super::sidebar::liked_cover(ui, rect, radius);
-        } else {
+        } else if arriving.is_none() {
             widgets::paint_cover_with_thumbnail(
                 ui,
                 &palette,
@@ -152,6 +161,7 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
                     softened: softened.as_ref(),
                     thumbnail: hero.images.thumbnail,
                     align_thumbnail: hero.images.align_thumbnail,
+                    made_for: None,
                 },
                 rect,
                 radius,
@@ -159,6 +169,7 @@ pub(super) fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
                 Some(app.backend.art()),
             );
         }
+        super::stage::hero_drawn(ui, from);
         ui.vertical(|ui| {
             let width = ui.available_width();
             ui.set_width(width);
@@ -1218,6 +1229,8 @@ struct SongRows<'t, 'a> {
     missing: Option<u32>,
     retry_shown: bool,
     retry: bool,
+    /// What glides to its place when the list changes.
+    gliding: Option<Rows>,
 }
 
 impl SongRows<'_, '_> {
@@ -1228,6 +1241,13 @@ impl SongRows<'_, '_> {
         let palette = self.app.palette;
         let locale = self.app.locale;
         self.last_row = Some(row);
+        if let Some(rows) = &mut self.gliding {
+            let item = (self.view.item_index)(row).map(|index| self.view.table.items[index].0.uri());
+            match item.filter(|uri| !uri.is_empty()) {
+                Some(uri) => rows.row(ui, rows::key(uri), y_range.min),
+                None => rows.stop(ui),
+            }
+        }
         let rect = Rect::from_x_y_ranges(view.x_range, y_range);
         let clip = rect.intersect(view.clip);
         // A placeholder lays itself out across the row; a song row only
@@ -1813,6 +1833,7 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             missing: None,
             retry_shown: false,
             retry: false,
+            gliding: Rows::new(ui, rows_id, pos2(0.0, list_top), rows),
         };
         let mut song_table = fastframe_ui::Table::new(&mut state, &columns)
             .id_salt("song-table")
@@ -1848,8 +1869,12 @@ fn table_contents(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             missing: first_missing,
             retry,
             pending_focus,
+            gliding,
             ..
         } = song_rows;
+        if let Some(gliding) = gliding {
+            gliding.end(ui);
+        }
         missing = first_missing;
         if show_cover {
             prefetch_covers(ui, app, rows_id, near, &item_index, table.items);
