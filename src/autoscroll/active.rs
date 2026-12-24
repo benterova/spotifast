@@ -418,7 +418,7 @@ pub fn show<R>(
             area = area.vertical_scroll_offset(offset.y);
         }
     }
-    let output = area.show(ui, contents);
+    let output = crate::touch::axis::show(ui, id, axes, area, contents);
     debug_assert_eq!(
         output.id, id,
         "the scroll area's id is derived as egui derives it"

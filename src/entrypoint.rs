@@ -1540,6 +1540,7 @@ impl eframe::App for Shell {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         spotifast::touch::announce(ctx, raw_input);
+        spotifast::touch::axis::steer(ctx, raw_input);
         #[cfg(feature = "demo")]
         if let Some(drag) = self.drag.as_mut() {
             // The script owns the pointer: drop whatever the real one did.

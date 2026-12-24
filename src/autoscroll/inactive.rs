@@ -33,10 +33,12 @@ pub fn show<R>(
     ui: &mut Ui,
     id_salt: impl AsIdSalt,
     area: ScrollArea,
-    _axes: egui::Vec2b,
+    axes: egui::Vec2b,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    area.id_salt(id_salt).show(ui, contents)
+    // The id ScrollArea gives itself.
+    let id = ui.make_persistent_id(egui::IdSalt::new(&id_salt));
+    crate::touch::axis::show(ui, id, axes, area.id_salt(id_salt), contents)
 }
 
 pub fn lyrics(_ui: &Ui, _id: Id) {}

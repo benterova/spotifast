@@ -3620,14 +3620,17 @@ pub fn chip_row(
     // setting.
     let style = std::sync::Arc::clone(ui.style());
     ui.style_mut().always_scroll_the_only_direction = true;
-    let row = egui::ScrollArea::horizontal()
+    let area = egui::ScrollArea::horizontal()
         .id_salt(id)
         .animated(false)
         .auto_shrink([false, true])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal(add_contents);
-        });
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    // The id ScrollArea gives itself.
+    let area_id = ui.make_persistent_id(egui::IdSalt::new(id));
+    let row = crate::touch::axis::show(ui, area_id, egui::Vec2b::new(true, false), area, |ui| {
+        ui.horizontal(add_contents);
+    });
+    debug_assert_eq!(row.id, area_id);
     ui.set_style(style);
     let rect = row.inner_rect;
     let hidden = row.content_size.x - row.state.clamped_offset().x - rect.width();

@@ -5,6 +5,8 @@
 
 use egui::{Context, Event, Sense};
 
+pub mod axis;
+
 fn id() -> egui::Id {
     egui::Id::unique("last-input-was-touch")
 }
@@ -22,6 +24,7 @@ pub fn note(ctx: &Context) {
     if let Some(mouse) = mouse {
         ctx.data_mut(|data| data.insert_temp(id(), !mouse));
     }
+    axis::note(ctx);
 }
 
 /// Say that there is a touch screen before anybody touches it, once. egui lets a finger scroll only after it
