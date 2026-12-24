@@ -39,6 +39,21 @@ const LIGHT_STRENGTH: f32 = 1.5;
 /// The gap between spectrum bars.
 const SPECTRUM_GAP: f32 = 2.0;
 
+/// Sizes for a finger. The seek bar has a row of its own along the top, as wide as the window, and everything
+/// below it can be hit with a thumb.
+const TOUCH_HEIGHT: f32 = 132.0;
+const TOUCH_SEEK_ROW: f32 = 44.0;
+const TOUCH_BUTTON: f32 = 50.0;
+const TOUCH_ICON: f32 = 24.0;
+const TOUCH_TRANSPORT_WIDTHS: [f32; 5] = [50.0, 56.0, 64.0, 56.0, 50.0];
+const TOUCH_TRANSPORT_GAP: f32 = 6.0;
+const TOUCH_VOLUME: f32 = 110.0;
+
+/// The bar's height: more for a finger than for a mouse.
+pub(crate) fn height(ctx: &egui::Context) -> f32 {
+    if crate::touch::active(ctx) { TOUCH_HEIGHT } else { theme::PLAYER_BAR_HEIGHT }
+}
+
 /// Forget this bar's animation session while the sign-in screen is shown.
 pub(crate) fn end_tint_session(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<u64>(egui::Id::unique(TINT_SESSION_ID)));
@@ -48,7 +63,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
     egui::Panel::bottom("player-bar")
-        .exact_size(theme::PLAYER_BAR_HEIGHT)
+        .exact_size(height(ui.ctx()))
         .resizable(false)
         .show_separator_line(false)
         .frame(
@@ -86,8 +101,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 rect.top() + 0.5,
                 egui::Stroke::new(1.0, palette.outline),
             );
+            // Under a finger the seek bar takes the top of the bar, and the rest shares the row below it.
+            let touch = crate::touch::active(ui.ctx());
+            let whole = rect;
+            let rect = if touch {
+                Rect::from_min_max(pos2(rect.left(), rect.top() + TOUCH_SEEK_ROW - 4.0), rect.max)
+            } else {
+                rect
+            };
             let width = rect.width();
-            let side = (width * 0.3).clamp(200.0, 420.0);
+            let side = if touch {
+                ((width - transport_width(true)) / 2.0 - TOUCH_TRANSPORT_GAP).max(120.0)
+            } else {
+                (width * 0.3).clamp(200.0, 420.0)
+            };
             let cy = rect.center().y;
             let left = Rect::from_min_max(rect.min, pos2(rect.left() + side, rect.bottom()));
             let center = Rect::from_min_max(
@@ -100,16 +127,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // is sized to its content and centred on the bar's midline.
             now_playing_block(app, ui, left, now.as_ref());
 
-            transport(app, ui, now.as_ref(), center);
+            transport(app, ui, now.as_ref(), center, whole);
 
+            let band = if touch { TOUCH_BUTTON } else { 30.0 };
             let right_band =
-                Rect::from_min_size(pos2(rect.right() - side, cy - 15.0), vec2(side, 30.0));
+                Rect::from_min_size(pos2(rect.right() - side, cy - band / 2.0), vec2(side, band));
             let mut right_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(right_band)
                     .layout(Layout::right_to_left(Align::Center)),
             );
-            let transport_right = center.center().x + transport_width() / 2.0;
+            let transport_right = center.center().x + transport_width(touch) / 2.0;
             let badge = extras(app, &mut right_ui, now.as_ref(), transport_right);
             // An open tooltip stays while the pointer is inside its widget's
             // rect, and this one spans the bar: offer it only while the empty
@@ -428,7 +456,15 @@ fn eased_fill(ctx: &egui::Context, panel: Color32, tint: Option<Color32>) -> Col
 fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option<&NowPlaying>) {
     let palette = app.palette;
     let cy = region.center().y;
-    let cover_rect = Rect::from_min_size(pos2(region.left() + 4.0, cy - 28.0), Vec2::splat(56.0));
+    let touch = crate::touch::active(ui.ctx());
+    let cover = if touch { 68.0 } else { 56.0 };
+    let (title_font, subtitle_font) = if touch {
+        (theme::medium(16.0), theme::regular(14.0))
+    } else {
+        (theme::medium(14.0), theme::regular(12.0))
+    };
+    let cover_rect =
+        Rect::from_min_size(pos2(region.left() + 4.0, cy - cover / 2.0), Vec2::splat(cover));
 
     let Some(now) = now else {
         super::widgets::paint_cover(ui, &palette, None, cover_rect, 6.0, Icon::Music, None);
@@ -517,21 +553,28 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             app.actions.push(Action::SettingsChanged);
         }
     }
-    let heart_width = if now.is_episode { 0.0 } else { 42.0 };
+    let heart_width = if now.is_episode {
+        0.0
+    } else if touch {
+        TOUCH_BUTTON + 4.0
+    } else {
+        42.0
+    };
     let text_left = cover_rect.right() + 12.0;
     let text_width = (region.right() - text_left - heart_width).max(40.0);
     let displayed_text_width: f32 = {
         let title =
             ui.painter()
-                .layout_no_wrap(now.title.clone(), theme::medium(14.0), palette.text);
+                .layout_no_wrap(now.title.clone(), title_font.clone(), palette.text);
         let subtitle = ui.painter().layout_no_wrap(
             now.subtitle.clone(),
-            theme::regular(12.0),
+            subtitle_font.clone(),
             palette.secondary,
         );
         title.size().x.max(subtitle.size().x).min(text_width)
     };
-    let info_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
+    let half = if touch { 21.0 } else { 18.0 };
+    let info_rect = Rect::from_min_size(pos2(text_left, cy - half), vec2(text_width, half * 2.0));
 
     let mut text_ui = ui.new_child(
         UiBuilder::new()
@@ -540,7 +583,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     );
     text_ui.set_clip_rect(info_rect.intersect(ui.clip_rect()));
     text_ui.spacing_mut().item_spacing.y = 2.0;
-    let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
+    let title_response = theme::link(&mut text_ui, &now.title, title_font.clone(), palette.text)
         .interact(drag_sense);
     if title_response.clicked() {
         if let Some(id) = &now.album_id {
@@ -552,7 +595,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let mut responses = vec![cover_response, title_response];
     text_ui.horizontal_top(|ui| {
         if now.artists.is_empty() {
-            let response = theme::link(ui, &now.subtitle, theme::regular(12.0), palette.secondary)
+            let response = theme::link(ui, &now.subtitle, subtitle_font.clone(), palette.secondary)
                 .interact(drag_sense);
             if response.clicked()
                 && let Some(id) = &now.show_id
@@ -564,12 +607,12 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             ui.spacing_mut().item_spacing.x = 0.0;
             for (index, artist) in now.artists.iter().enumerate() {
                 if index > 0 {
-                    theme::text(ui, ", ", theme::regular(12.0), palette.secondary);
+                    theme::text(ui, ", ", subtitle_font.clone(), palette.secondary);
                 }
                 let response = if artist.id.is_some() {
-                    theme::link(ui, &artist.name, theme::regular(12.0), palette.secondary)
+                    theme::link(ui, &artist.name, subtitle_font.clone(), palette.secondary)
                 } else {
-                    theme::text(ui, &artist.name, theme::regular(12.0), palette.secondary)
+                    theme::text(ui, &artist.name, subtitle_font.clone(), palette.secondary)
                 }
                 .interact(drag_sense);
                 if response.clicked()
@@ -629,14 +672,16 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         };
         // Sit the heart just past the actual text, not at the region's far
         // edge, so it stays visually attached to the title.
-        let heart_x = (text_left + displayed_text_width + 21.0).min(region.right() - 21.0);
-        let heart_rect = Rect::from_center_size(pos2(heart_x, cy), Vec2::splat(30.0));
+        let (reach, cell, size) =
+            if touch { (TOUCH_BUTTON / 2.0 + 2.0, TOUCH_BUTTON, TOUCH_ICON) } else { (21.0, 30.0, 17.0) };
+        let heart_x = (text_left + displayed_text_width + reach).min(region.right() - reach);
+        let heart_rect = Rect::from_center_size(pos2(heart_x, cy), Vec2::splat(cell));
         let mut heart_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(heart_rect)
                 .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
         );
-        let response = theme::icon_button(&mut heart_ui, icon, 17.0, color, hover, &tooltip);
+        let response = theme::icon_button(&mut heart_ui, icon, size, color, hover, &tooltip);
         let popup_id = egui::Id::unique(LIKED_POPUP_ID);
         let query_id = popup_id.with("query");
         let checks_id = popup_id.with("checks");
@@ -728,8 +773,12 @@ const TRANSPORT_WIDTHS: [f32; 5] = [29.0, 30.0, 36.0, 30.0, 29.0];
 const TRANSPORT_GAP: f32 = 10.0;
 
 /// The transport's buttons from Shuffle to Repeat, centred in the bar.
-fn transport_width() -> f32 {
-    TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
+fn transport_width(touch: bool) -> f32 {
+    if touch {
+        TOUCH_TRANSPORT_WIDTHS.iter().sum::<f32>() + TOUCH_TRANSPORT_GAP * 4.0
+    } else {
+        TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
+    }
 }
 
 /// The id of the transport's `name` button, drawn in its cell without the
@@ -740,8 +789,9 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
     ui.scope_id().with(("transport", name))
 }
 
-fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
+fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect, whole: Rect) {
     let palette = app.palette;
+    let touch = crate::touch::active(ui.ctx());
     // Everything here is placed with explicit rects: egui's implicit rows
     // centre each widget in the row height known when it is added, which
     // left earlier icons riding high next to the play disc.
@@ -751,7 +801,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     // above the bar's midline and the progress row 23px below it. Measured
     // on screen this puts equal breathing room above and beneath the
     // cluster.
-    let cy = region.center().y - 8.0;
+    let cy = region.center().y - if touch { 0.0 } else { 8.0 };
     let enabled = now.is_some_and(|now| now.can_control) || app.is_connected();
     let playing = now.is_some_and(|now| now.playing);
     let loading = now.is_some_and(|now| now.loading);
@@ -763,11 +813,15 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         palette.dim
     };
 
-    let widths = TRANSPORT_WIDTHS;
-    let mut x = region.center().x - transport_width() / 2.0;
+    let (widths, gap, cell, disc_size, small, large) = if touch {
+        (TOUCH_TRANSPORT_WIDTHS, TOUCH_TRANSPORT_GAP, 64.0, 60.0, TOUCH_ICON, 30.0)
+    } else {
+        (TRANSPORT_WIDTHS, TRANSPORT_GAP, 36.0, 36.0, 17.0, 18.0)
+    };
+    let mut x = region.center().x - transport_width(touch) / 2.0;
     let mut slot = |width: f32| {
-        let rect = Rect::from_center_size(pos2(x + width / 2.0, cy), vec2(width, 36.0));
-        x += width + TRANSPORT_GAP;
+        let rect = Rect::from_center_size(pos2(x + width / 2.0, cy), vec2(width, cell));
+        x += width + gap;
         rect
     };
     let centered = |ui: &mut egui::Ui, rect: Rect| {
@@ -786,7 +840,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[0]),
         Icon::Shuffle,
-        17.0,
+        small,
         shuffle_color,
         if shuffle {
             palette.accent_hover
@@ -814,7 +868,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[1]),
         Icon::SkipBackFilled,
-        18.0,
+        large,
         dim,
         palette.text,
         hidden,
@@ -830,7 +884,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         let mut cell = centered(ui, disc);
         theme::circle_spinner(
             &mut cell,
-            36.0,
+            disc_size,
             palette.text,
             palette.window,
             &gettext(app.locale, "Loading…"),
@@ -848,7 +902,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             id,
             disc,
             icon,
-            36.0,
+            disc_size,
             palette.text,
             hover,
             palette.window,
@@ -870,7 +924,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[3]),
         Icon::SkipForwardFilled,
-        18.0,
+        large,
         dim,
         palette.text,
         hidden,
@@ -900,7 +954,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         id,
         slot(widths[4]),
         repeat_icon,
-        17.0,
+        small,
         repeat_color,
         if repeat == RepeatMode::Off {
             palette.text
@@ -917,8 +971,13 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
 
     // Progress row, just below the buttons (disc bottom + 6px gap + half of
     // the time text's line height).
-    let row_cy = cy + 31.0;
-    let slider_width = (region.width() - 120.0).clamp(120.0, 620.0);
+    // For a finger it is the bar's top row, from edge to edge with room for the times.
+    let (row_cy, slider_width, slider_height, time_font) = if touch {
+        let width = (whole.width() - 116.0).max(120.0);
+        (whole.top() + TOUCH_SEEK_ROW / 2.0, width, 20.0, theme::regular(14.0))
+    } else {
+        (cy + 31.0, (region.width() - 120.0).clamp(120.0, 620.0), 16.0, theme::regular(11.5))
+    };
     let (position, duration) = now
         .map(|now| (now.position_ms, now.duration_ms))
         .unwrap_or((0, 0));
@@ -936,11 +995,11 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         pos2(slider_left - 8.0, row_cy),
         egui::Align2::RIGHT_CENTER,
         util::format_duration_ms(shown_position),
-        theme::regular(11.5),
+        time_font.clone(),
         time_color,
     );
     let slider_rect =
-        Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, 16.0));
+        Rect::from_center_size(pos2(region.center().x, row_cy), vec2(slider_width, slider_height));
     // The slider fills its rectangle, as it did in a child Ui of its own;
     // the id that child took stays taken, so the bar's later ids keep.
     ui.skip_ahead_auto_ids(1);
@@ -972,7 +1031,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         pos2(slider_left + slider_width + 8.0, row_cy),
         egui::Align2::LEFT_CENTER,
         util::format_duration_ms(duration),
-        theme::regular(11.5),
+        time_font,
         time_color,
     );
 }
@@ -987,6 +1046,28 @@ fn full_screen_button_fits(room: f32) -> bool {
     room >= EXTRAS_WIDTH + 18.0 + theme::ICON_BUTTON_PAD + 6.0 + TRANSPORT_GAP
 }
 
+/// A button at the bar's right end: a thumb's square under a finger.
+fn bar_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    color: Color32,
+    hover: Color32,
+    tooltip: &str,
+) -> egui::Response {
+    if !crate::touch::active(ui.ctx()) {
+        return theme::icon_button(ui, icon, 18.0, color, hover, tooltip);
+    }
+    let hidden = ui.opacity() == 0.0;
+    let (id, cell) = ui.allocate_space(Vec2::splat(TOUCH_BUTTON));
+    theme::icon_button_in_cell(ui, id, cell, icon, TOUCH_ICON, color, hover, hidden, tooltip)
+}
+
+/// Whether a finger's volume slider and mute button have room beside the devices, queue and lyrics buttons. The
+/// tablet's own volume keys work without them.
+fn touch_volume_fits(room: f32) -> bool {
+    room >= TOUCH_VOLUME + 4.0 * TOUCH_BUTTON + 5.0 * 4.0 + 4.0 + TOUCH_TRANSPORT_GAP
+}
+
 /// The controls at the bar's right end. Gives the format badge, which has a
 /// tooltip but takes no clicks, when it is drawn.
 fn extras(
@@ -996,7 +1077,8 @@ fn extras(
     transport_right: f32,
 ) -> Option<egui::Response> {
     let palette = app.palette;
-    ui.spacing_mut().item_spacing.x = 6.0;
+    let touch = crate::touch::active(ui.ctx());
+    ui.spacing_mut().item_spacing.x = if touch { 4.0 } else { 6.0 };
     let volume = now
         .map(|now| now.volume_percent)
         .unwrap_or_else(|| crate::app::volume_to_percent(app.local.volume));
@@ -1011,17 +1093,23 @@ fn extras(
     // The bar's last control, right of the volume, like Spotify's. It gives
     // way before anything else, once Listening activity has; **F** stays.
     let room = ui.max_rect().right() - transport_right;
-    if full_screen_button_fits(room) {
+    let full_screen = if touch {
+        touch_volume_fits(room - TOUCH_BUTTON - 4.0)
+    } else {
+        full_screen_button_fits(room)
+    };
+    if full_screen {
         let inside = app.lyrics_fullscreen.is_some();
         let (icon, tip) = if inside {
             (Icon::Shrink, gettext(app.locale, "Leave full screen (Esc)"))
         } else {
             (Icon::Expand, gettext(app.locale, "Full screen lyrics"))
         };
-        if theme::icon_button(ui, icon, 18.0, palette.secondary, palette.text, &tip).clicked() {
+        if bar_button(ui, icon, palette.secondary, palette.text, &tip).clicked() {
             app.actions.push(Action::SetLyricsFullscreen(!inside));
         }
     }
+    if !touch || touch_volume_fits(room) {
     let controls = ui.add_enabled_ui(adjustable, |ui| {
         match thin_slider(
             ui,
@@ -1029,7 +1117,7 @@ fn extras(
             egui::Id::unique("volume-slider"),
             &gettext(app.locale, "Volume (%)"),
             shown as f32 / 100.0,
-            92.0,
+            if touch { TOUCH_VOLUME } else { 92.0 },
             Some(0.05),
         ) {
             SliderEvent::Dragging(value) => {
@@ -1050,10 +1138,9 @@ fn extras(
             34..=66 => Icon::Volume1,
             _ => Icon::Volume2,
         };
-        if theme::icon_button(
+        if bar_button(
             ui,
             volume_icon,
-            18.0,
             palette.secondary,
             palette.text,
             &if shown == 0 {
@@ -1079,16 +1166,16 @@ fn extras(
         ));
     }
     ui.add_space(4.0);
+    }
     let remote = now.is_some_and(|now| !now.local) && !app.targets_own_soloist();
     // Playing elsewhere, the button shows that device's own icon.
     let icon = now
         .filter(|_| remote)
         .and_then(|now| now.device_kind.as_deref())
         .map_or(Icon::Speaker, super::devices::device_icon);
-    let devices = theme::icon_button(
+    let devices = bar_button(
         ui,
         icon,
-        18.0,
         if remote {
             palette.accent
         } else {
@@ -1107,10 +1194,9 @@ fn extras(
         app.actions.push(Action::ToggleDevicesPopup);
     }
     let queue_open = app.show_queue_panel || matches!(app.page(), Page::Queue);
-    let queue_button = theme::icon_button(
+    let queue_button = bar_button(
         ui,
         Icon::ListVideo,
-        18.0,
         if queue_open {
             palette.accent
         } else {
@@ -1133,10 +1219,9 @@ fn extras(
                 .collect(),
         });
     }
-    if theme::icon_button(
+    if bar_button(
         ui,
         Icon::Mic,
-        18.0,
         if app.show_lyrics_panel {
             palette.accent
         } else {
@@ -1151,12 +1236,12 @@ fn extras(
     }
     // The Listening activity button is the first to go in a narrow window,
     // so it never crowds the transport.
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
+    let left = ui.min_rect().left() - ui.spacing().item_spacing.x 
+        - if touch { TOUCH_BUTTON } else { 18.0 + theme::ICON_BUTTON_PAD };
     if left - transport_right >= TRANSPORT_GAP
-        && theme::icon_button(
+        && bar_button(
             ui,
             Icon::Users,
-            18.0,
             if app.show_friends_panel {
                 palette.accent
             } else {
@@ -1448,6 +1533,16 @@ mod player_bar_tint_tests {
 
         let accent = Color32::from_rgb(30, 215, 96);
         assert_eq!(vis_colours(None, accent, true).len(), 2);
+    }
+
+    /// Held upright the tablet has no room for the volume slider, sideways it has. The transport fits both ways.
+    #[test]
+    fn a_fingers_bar_fits_both_ways_up() {
+        let room = |width: f32| (width - 32.0 - transport_width(true)) / 2.0;
+        assert!(touch_volume_fits(room(1280.0)));
+        assert!(!touch_volume_fits(room(800.0)));
+        assert!(room(800.0) >= 3.0 * (TOUCH_BUTTON + 4.0) + TOUCH_TRANSPORT_GAP);
+        assert!(TOUCH_TRANSPORT_WIDTHS.iter().all(|width| *width >= 48.0));
     }
 
     /// A window too narrow for it loses the button, not the volume.
