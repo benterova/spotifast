@@ -4,6 +4,7 @@
 //! All colors use [`Palette`] so light, dark, and album-art-tinted themes stay
 //! consistent.
 
+use crate::motion::glide;
 use crate::i18n::{Locale, gettext};
 use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, Vec2};
 use std::borrow::Cow;
@@ -692,9 +693,11 @@ pub fn icon_button(
     // place, focus and name but paints nothing anyway.
     let hidden = ui.opacity() == 0.0;
     let ctx = ui.ctx().clone();
+    let mark = crate::touch::swipe::mark(ui);
     let response = show_icon_button(&ctx, icon, size, color, hover, hidden, |button| {
         ui.add(button)
     });
+    icon_button_moves(ui, &response, mark, icon, hidden);
     name_icon_button(ui, response, tooltip)
 }
 
@@ -718,9 +721,11 @@ pub fn icon_button_at(
     hidden: bool,
     tooltip: &str,
 ) -> Response {
+    let mark = crate::touch::swipe::mark(ui);
     let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
         button.show_at(ui, id, rect)
     });
+    icon_button_moves(ui, &response, mark, icon, hidden);
     name_icon_button(ui, response, tooltip)
 }
 
@@ -742,10 +747,39 @@ pub fn icon_button_in_cell(
     hidden: bool,
     tooltip: &str,
 ) -> Response {
+    let mark = crate::touch::swipe::mark(ui);
     let response = show_icon_button(ui.ctx(), icon, size, color, hover, hidden, |button| {
         button.show_in_cell(ui, id, cell)
     });
+    icon_button_moves(ui, &response, mark, icon, hidden);
     name_icon_button(ui, response, tooltip)
+}
+
+/// An icon that takes the place of another, a pause for a play or a full heart for an empty one, grows into it.
+fn icon_changes(ui: &egui::Ui, id: egui::Id, from: egui::layers::ShapeIdx, center: egui::Pos2, icon: Icon) {
+    if let Some(at) = glide::changed(ui.ctx(), id, icon as u64) {
+        glide::faded(ui, from, crate::touch::swipe::mark(ui), at);
+        glide::scaled(ui, from, center, 0.55 + 0.45 * at);
+    }
+}
+
+/// What an icon button's icon does under a finger and when it changes.
+fn icon_button_moves(
+    ui: &egui::Ui,
+    response: &Response,
+    from: egui::layers::ShapeIdx,
+    icon: Icon,
+    hidden: bool,
+) {
+    if hidden || !glide::lively(ui.ctx()) {
+        return;
+    }
+    // Only these have two looks, and rows have many buttons.
+    if matches!(icon, Icon::Heart | Icon::HeartFilled | Icon::PlayFilled | Icon::PauseFilled) {
+        icon_changes(ui, response.id, from, response.rect.center(), icon);
+    }
+    let press = glide::press_of(ui.ctx(), response);
+    glide::scaled(ui, from, response.rect.center(), 1.0 - 0.1 * press);
 }
 
 /// Builds an icon button and hands it to `show`.
@@ -927,6 +961,7 @@ fn paint_circle_button(
 ) -> Response {
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
+    let mark = crate::touch::swipe::mark(ui);
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let grow = if hovered { 1.05 } else { 1.0 };
@@ -937,7 +972,11 @@ fn paint_circle_button(
         let offset = play_glyph_offset(icon, icon_size);
         let icon_rect =
             egui::Rect::from_center_size(rect.center() + offset, Vec2::splat(icon_size));
+        let icon_mark = crate::touch::swipe::mark(ui);
         icon.image(icon_color, icon_size).paint_at(ui, icon_rect);
+        icon_changes(ui, response.id, icon_mark, rect.center(), icon);
+        let press = glide::press_of(ui.ctx(), &response);
+        glide::scaled(ui, mark, rect.center(), 1.0 - 0.07 * press);
     }
     focus_ring(ui, &response);
     if tooltip.is_empty() {

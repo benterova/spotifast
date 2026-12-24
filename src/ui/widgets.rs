@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
 use crate::model::{Action, Dialog, DragEntry, DragTrack, Page, RowContext, RowPick};
 use crate::theme::{self, Icon, Palette};
+use crate::motion::glide::{self, Glide};
 use crate::touch::swipe::{self, Song as Swiped};
 use crate::util;
 use egui::emath::GuiRounding as _;
@@ -44,6 +45,49 @@ pub(super) struct CoverSources<'a> {
     pub softened: Option<&'a egui::TextureHandle>,
     pub thumbnail: Option<&'a str>,
     pub align_thumbnail: bool,
+    /// The size whose copy is painted, for a cover that is on its way and has another size in each frame.
+    pub made_for: Option<Vec2>,
+}
+
+/// Covers that a list or a page waits for, and those that have just arrived and fade in.
+#[derive(Clone, Default)]
+struct Arrivals {
+    waiting: std::collections::HashSet<u64>,
+    fading: Vec<(u64, Glide)>,
+}
+
+/// How much of the cover `url` shows: it fades in if its placeholder was there before it.
+fn arrived(ui: &Ui, url: Option<&str>, loaded: bool) -> f32 {
+    let ctx = ui.ctx();
+    let Some(url) = url.filter(|_| glide::lively(ctx)) else {
+        return 1.0;
+    };
+    let key = egui::Id::unique(url).value();
+    let now = glide::now(ctx);
+    let shown = ctx.data_mut(|data| {
+        let covers = data.get_temp_mut_or_default::<Arrivals>(egui::Id::unique("cover-arrivals"));
+        if !loaded {
+            // Those that never came must not pile up.
+            if covers.waiting.len() > 400 {
+                covers.waiting.clear();
+            }
+            covers.waiting.insert(key);
+            return 0.0;
+        }
+        if covers.waiting.is_empty() && covers.fading.is_empty() {
+            return 1.0;
+        }
+        if covers.waiting.remove(&key) {
+            covers.fading.push((key, Glide::new(0.0, 1.0, glide::SMALL, now)));
+        }
+        let shown = covers.fading.iter_mut().find(|(of, _)| *of == key).map_or(1.0, |(_, glide)| glide.step(now));
+        covers.fading.retain(|(of, glide)| if *of == key { !glide.over() } else { glide.age(now) < 1.0 });
+        shown
+    });
+    if loaded && shown < 1.0 {
+        ctx.request_repaint();
+    }
+    shown
 }
 
 pub fn paint_cover(
@@ -84,14 +128,15 @@ pub(super) fn paint_cover_with_thumbnail(
         return;
     }
     let corner = CornerRadius::same(radius.min(127.0) as u8);
-    let at = |url| CoverAt { url, rect, corner };
+    let made_for = sources.made_for.unwrap_or(rect.size());
+    let at = |url| CoverAt { url, rect, corner, made_for };
     // A copy at this size, or while it is made, the nearest copy of the
     // same artwork already on the GPU.
-    let loaded = sources.requested.is_some_and(|url| {
-        paint_cover_url(ui, at(url), art, false) || paint_nearest_copy(ui, at(url), art)
-    }) || sources
-        .previous
-        .is_some_and(|url| paint_ready_cover_url(ui, at(url), art))
+    let from = swipe::mark(ui);
+    let loaded = sources
+        .requested
+        .is_some_and(|url| paint_cover_url(ui, at(url), art, false) || paint_nearest_copy(ui, at(url), art))
+        || sources.previous.is_some_and(|url| paint_ready_cover_url(ui, at(url), art))
         || sources.softened.is_some_and(|texture| {
             paint_cover_texture(
                 ui,
@@ -105,7 +150,24 @@ pub(super) fn paint_cover_with_thumbnail(
         || sources
             .thumbnail
             .is_some_and(|url| paint_cover_url(ui, at(url), art, sources.align_thumbnail));
-    if !loaded {
+    let shown = arrived(ui, sources.requested, loaded);
+    if loaded && shown >= 1.0 {
+        return;
+    }
+    // The placeholder below a cover that has just arrived.
+    let cover = loaded.then(|| {
+        ui.ctx().graphics_mut(|graphics| {
+            let list = graphics.entry(ui.layer_id());
+            let mut cover = None;
+            for index in from.0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                    cover = Some(std::mem::replace(&mut shape.shape, egui::Shape::Noop));
+                });
+            }
+            cover
+        })
+    });
+    {
         let painter = ui.painter();
         let fill = if palette.dark {
             palette.surface_hover
@@ -120,6 +182,12 @@ pub(super) fn paint_cover_with_thumbnail(
         let icon_size = (rect.width() * 0.42).clamp(12.0, 64.0);
         theme::paint_icon(ui, fallback, rect, icon_size, palette.dim);
     }
+    if let Some(Some(cover)) = cover {
+        let mut painter = ui.painter().clone();
+        // The one of `ui` is in the cover already.
+        painter.set_opacity(shown);
+        painter.add(cover);
+    }
 }
 
 /// A cover to paint: its artwork, where it goes, and its corners.
@@ -128,6 +196,8 @@ struct CoverAt<'a> {
     url: &'a str,
     rect: Rect,
     corner: CornerRadius,
+    /// The size its copy is made for, which stays while the cover grows.
+    made_for: Vec2,
 }
 
 /// Paints `cover`'s artwork only if it needs no wait on the network: a
@@ -142,8 +212,8 @@ fn paint_ready_cover_url(
 }
 
 /// The size of the copy of a cover drawn at `rect`.
-fn cover_copy_pixels(ui: &Ui, rect: Rect) -> u32 {
-    crate::images::cover_pixels(rect.width().max(rect.height()) * ui.ctx().pixels_per_point())
+fn cover_copy_pixels(ui: &Ui, size: Vec2) -> u32 {
+    crate::images::cover_pixels(size.max_elem() * ui.ctx().pixels_per_point())
 }
 
 /// Paints the copy of `cover`'s artwork already on the GPU that is nearest
@@ -154,14 +224,14 @@ fn paint_nearest_copy(ui: &Ui, cover: CoverAt<'_>, art: Option<&crate::images::A
     let Some(art) = art else {
         return false;
     };
-    let Some(uri) = art.nearest_copy(cover.url, cover_copy_pixels(ui, cover.rect)) else {
+    let Some(uri) = art.nearest_copy(cover.url, cover_copy_pixels(ui, cover.made_for)) else {
         return false;
     };
     let image = egui::Image::new(uri.as_str())
         .texture_options(crate::images::COVER_TEXTURE)
         .show_loading_spinner(false);
     let Ok(egui::load::TexturePoll::Ready { texture }) =
-        image.load_for_size(ui.ctx(), cover.rect.size())
+        image.load_for_size(ui.ctx(), cover.made_for)
     else {
         return false;
     };
@@ -200,7 +270,7 @@ fn stand_in(
 /// Paints the playing song's cover. A new song's cover still being made
 /// keeps the last song's in its place for a moment, so a change of song
 /// does not pass through the placeholder. `key` tells apart the places that
-/// show it.
+/// show it. Returns the address of the cover that shows.
 pub fn playing_cover(
     ui: &Ui,
     palette: &Palette,
@@ -209,7 +279,7 @@ pub fn playing_cover(
     url: Option<&str>,
     rect: Rect,
     radius: f32,
-) {
+) -> String {
     let id = egui::Id::unique(("playing-cover", key));
     let now = ui.input(|input| input.time);
     let shown = ui.ctx().data(|data| data.get_temp::<ShownCover>(id));
@@ -236,8 +306,10 @@ pub fn playing_cover(
             _ => std::sync::Arc::from(url),
         };
         ui.ctx()
-            .data_mut(|data| data.insert_temp(id, ShownCover { url, seen: now }));
+            .data_mut(|data| data.insert_temp(id, ShownCover { url: url.clone(), seen: now }));
+        return url.to_string();
     }
+    previous.map(|url| url.to_string()).unwrap_or_default()
 }
 
 /// Paints `cover`'s artwork from a copy scaled on the CPU to the pixels it
@@ -250,7 +322,7 @@ fn paint_cover_url(
     shift_thumbnail: bool,
 ) -> bool {
     let CoverAt { rect, corner, .. } = cover;
-    let Some(texture) = cover_copy(ui, cover.url, rect.size(), art) else {
+    let Some(texture) = cover_copy(ui, cover.url, cover.made_for, art) else {
         return false;
     };
     paint_cover_texture(ui, texture, rect, corner, shift_thumbnail);
@@ -268,9 +340,8 @@ fn cover_copy(
     if let Some(art) = art {
         art.touch(url);
     }
-    let rect = Rect::from_min_size(pos2(0.0, 0.0), size);
     let scaled = (url.starts_with("https://") || url.starts_with("http://"))
-        .then(|| crate::images::scaled_uri(url, cover_copy_pixels(ui, rect)));
+        .then(|| crate::images::scaled_uri(url, cover_copy_pixels(ui, size)));
     let uri = scaled.as_deref().unwrap_or(url);
     let image = egui::Image::new(uri)
         .texture_options(crate::images::COVER_TEXTURE)
@@ -2061,12 +2132,17 @@ fn track_row_contents(
 pub(crate) struct Slid {
     clip: Rect,
     by: f32,
+    /// The finger took it out of the list.
+    out: bool,
 }
 
 impl Slid {
     /// Moves what was drawn of the row since `from`.
     pub fn slide(self, ui: &Ui, from: egui::layers::ShapeIdx) {
         swipe::moved(ui, self.clip, from, vec2(self.by, 0.0));
+        if self.out && glide::lively(ui.ctx()) {
+            super::stage::thrown_out(ui, from, self.clip);
+        }
     }
 }
 
@@ -2100,15 +2176,17 @@ pub(crate) fn swipe_song(
     if sides != [None, None] {
         axis::target(ui, id, rect, false);
     }
+    let mut out = false;
     let (by, does, shown) = if let Some(finger) = axis::sideways(ctx, id) {
         let (by, does) = swipe::follow(finger.way.x, rect.width(), sides);
         let shown = sides[usize::from(by < 0.0)];
         if finger.phase != Phase::Follow {
-            swipe::let_spring(ctx, id, by, shown);
+            swipe::let_spring(ctx, id, by, finger.speed.x, shown);
         }
         if finger.phase == Phase::Lift
             && let Some(does) = does
         {
+            out = does == Swiped::Unqueue;
             swiped_song(app, row, does);
         }
         (by, does.is_some(), shown)
@@ -2119,7 +2197,7 @@ pub(crate) fn swipe_song(
     if let Some(shown) = shown {
         swipe_strip(ui, &app.palette, rect, by, shown, does);
     }
-    Some(Slid { clip: rect.intersect(clip), by })
+    Some(Slid { clip: rect.intersect(clip), by, out })
 }
 
 /// What a swipe on a song does once the finger lifts.
@@ -2153,15 +2231,18 @@ fn swipe_strip(ui: &Ui, palette: &Palette, rect: Rect, by: f32, does: Swiped, en
         enough,
         crate::motion::seconds(ui.ctx(), 0.1),
     );
+    // It fills up on the way there.
+    let near = (by.abs() / swipe::far_enough(rect.width())).min(1.0);
     ui.painter()
-        .rect_filled(strip, CornerRadius::ZERO, super::blend(palette.surface_hover, strong, lit));
+        .rect_filled(strip, CornerRadius::ZERO, super::blend(palette.surface_hover, strong, near * 0.4 + lit * 0.6));
     // The icon stays in the middle of the strip, and stops where it is well in view.
     if by.abs() >= 28.0 {
         let inset = (by.abs() / 2.0).min(36.0);
         let x = if by > 0.0 { strip.left() + inset } else { strip.right() - inset };
         let cell = Rect::from_center_size(pos2(x, strip.center().y), Vec2::splat(26.0));
-        let size = if enough { 26.0 } else { 20.0 };
-        theme::paint_icon(ui, icon, cell, size, super::blend(palette.text, on_strong, lit));
+        let from = swipe::mark(ui);
+        theme::paint_icon(ui, icon, cell, 26.0, super::blend(palette.text, on_strong, lit));
+        glide::scaled(ui, from, cell.center(), 0.5 + 0.28 * near + 0.22 * lit);
     }
 }
 
@@ -3223,6 +3304,8 @@ pub fn card(
         response.scroll_to_me(None);
     }
     let mut play = false;
+    let mark = swipe::mark(ui);
+    let press = glide::press_of(ui.ctx(), &response);
     if ui.is_rect_visible(rect) {
         let hovered = ui.rect_contains_pointer(rect);
         if hovered {
@@ -3237,15 +3320,17 @@ pub fn card(
         let image_rect = Rect::from_min_size(rect.min + vec2(PAD, PAD), Vec2::splat(image_size));
         let radius = if circular { image_size / 2.0 } else { 6.0 };
         paint_shadow(ui, &palette, image_rect, radius);
-        paint_cover(
-            ui,
-            &palette,
-            image,
-            image_rect,
-            radius,
-            if circular { Icon::User } else { Icon::Music },
-            Some(app.backend.art()),
-        );
+        if !super::stage::card_cover(ui.ctx(), image, image_rect, radius, response.clicked()) {
+            paint_cover(
+                ui,
+                &palette,
+                image,
+                image_rect,
+                radius,
+                if circular { Icon::User } else { Icon::Music },
+                Some(app.backend.art()),
+            );
+        }
         let text_left = rect.left() + PAD;
         let title_galley = ellipsized(ui, title, title_font, palette.text, text_width, 1);
         let title_rect = Rect::from_min_size(
@@ -3303,6 +3388,7 @@ pub fn card(
             )
             .clicked();
         }
+        glide::scaled(ui, mark, rect.center(), 1.0 - 0.03 * press);
     }
     crate::autoscroll::row(ui, &response);
     theme::focus_ring(ui, &response);
@@ -3396,6 +3482,7 @@ pub fn skeleton_rows(ui: &mut Ui, palette: &Palette, locale: Locale, count: usiz
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let mark = swipe::mark(ui);
     let painter = ui.painter_at(rect);
     for index in 0..count {
         let top = rect.top() + theme::ROW_HEIGHT * index as f32;
@@ -3416,6 +3503,7 @@ pub fn skeleton_rows(ui: &mut Ui, palette: &Palette, locale: Locale, count: usiz
             painter.rect_filled(bar, CornerRadius::same(4), fill);
         }
     }
+    super::stage::placeholder(ui, mark);
 }
 
 /// Placeholder cards for a shelf that is loading, the size of the cards it
@@ -3457,6 +3545,7 @@ fn skeleton_cards_sized(
     height: f32,
 ) {
     let fill = skeleton_fill(palette);
+    let mark = swipe::mark(ui);
     const PAD: f32 = 12.0;
     for index in 0..count {
         let (rect, response) = ui.allocate_exact_size(vec2(CARD_WIDTH, height), Sense::hover());
@@ -3483,6 +3572,7 @@ fn skeleton_cards_sized(
         );
         painter.rect_filled(subtitle, CornerRadius::same(4), fill);
     }
+    super::stage::placeholder(ui, mark);
 }
 
 pub fn loading_row(ui: &mut Ui, palette: &Palette, locale: Locale) {
@@ -3674,7 +3764,12 @@ pub fn thin_slider_at(
             || dragging_value.is_some();
         // A finger covers the line, so it is thicker and always shows what to grab.
         let touch = crate::touch::active(ui.ctx());
-        let (line, knob) = if touch { (6.0, 9.0) } else { (4.0, 6.0) };
+        let held = if glide::lively(ui.ctx()) {
+            glide::pressed(ui.ctx(), id.with("held"), matches!(event, SliderEvent::Dragging(_)))
+        } else {
+            0.0
+        };
+        let (line, knob) = if touch { (6.0 + 4.0 * held, 9.0 + 3.0 * held) } else { (4.0, 6.0) };
         let bar = Rect::from_center_size(rect.center(), vec2(rect.width(), line));
         let track_color = if palette.dark {
             Color32::from_white_alpha(50)
