@@ -355,7 +355,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     match &app.queue {
         Loadable::Loaded(_) => {}
         Loadable::Loading | Loadable::NotLoaded => {
-            widgets::skeleton_rows(ui, &palette, app.locale, 8);
+            widgets::loading_row(ui, &palette, app.locale);
             return;
         }
         Loadable::Failed(error) => {
