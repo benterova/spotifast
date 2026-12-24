@@ -499,3 +499,49 @@ fn a_flick_carries_as_far_as_without_the_decision() {
         );
     }
 }
+
+/// How fast a finger is that was at these heights at these times, when it lifts at `lifted`.
+fn speed(steps: &[(f64, f32)], lifted: f64) -> f32 {
+    let mut gesture = Gesture {
+        row: Id::NULL,
+        page: Id::NULL,
+        sheet: true,
+        dragged: None,
+        since: 0.0,
+        now: 0.0,
+        origin: Pos2::ZERO,
+        finger: Pos2::ZERO,
+        told: Pos2::ZERO,
+        axis: None,
+        trail: [(0.0, Pos2::ZERO); 6],
+        behind: Vec2::ZERO,
+        left: 0.0,
+        stopped_glide: false,
+        over: false,
+    };
+    for (time, y) in steps {
+        gesture.now = *time;
+        gesture.moved(pos2(0.0, *y));
+        gesture.track();
+    }
+    gesture.now = lifted;
+    gesture.speed().y
+}
+
+#[test]
+fn a_finger_has_the_speed_of_its_last_moments() {
+    let steady: Vec<_> = (1_u8..30).map(|step| (f64::from(step) / 60.0, f32::from(step) * 10.0)).collect();
+    assert!((speed(&steady, 0.5) - 600.0).abs() < 5.0);
+    assert_eq!(speed(&steady, 1.0), 0.0, "it rested before it lifted");
+    // Slow at first and fast at the end.
+    let mut late = steady.clone();
+    late.extend((1_u8..8).map(|step| (0.5 + f64::from(step) / 60.0, 290.0 + f32::from(step) * 40.0)));
+    assert!(speed(&late, 0.63) > 2000.0);
+}
+
+#[test]
+fn a_quick_swipe_in_slow_frames_has_a_speed_too() {
+    assert!((speed(&[(0.05, 80.0)], 0.05) - 1600.0).abs() < 5.0, "one frame");
+    assert!((speed(&[(0.12, 120.0)], 0.12) - 1000.0).abs() < 5.0, "one very slow frame");
+    assert_eq!(speed(&[], 0.05), 0.0);
+}

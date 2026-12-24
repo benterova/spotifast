@@ -4,6 +4,7 @@
 use egui::{Context, Id, Rect, Ui, Vec2, layers::ShapeIdx};
 
 use super::axis::{Phase, Swipe};
+use crate::motion::glide::{self, Glide};
 
 /// How long something takes to spring back once it is let go, in seconds.
 const SPRING_BACK: f32 = 0.22;
@@ -11,6 +12,10 @@ const SPRING_BACK: f32 = 0.22;
 const STIFF: f32 = 0.12;
 /// The least distance of a flick that counts, in points.
 const FLICKED: f32 = 36.0;
+/// A finger that lifts faster than this, in points a second, throws the full player the way it goes.
+const THROWN: f32 = 420.0;
+/// The least distance for that.
+const THROWN_WAY: f32 = 24.0;
 
 /// What a swipe on a song does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,24 +81,33 @@ pub fn skip(swipe: Swipe, width: f32) -> Option<Skip> {
         .then_some(if way < 0.0 { Skip::Next } else { Skip::Previous })
 }
 
-/// How far open the full player stands under a finger, from 0 to 1, for a view `height` tall.
-pub fn opened(swipe: Swipe, height: f32, open: bool) -> f32 {
-    let part = swipe.way.y / height.max(1.0);
-    (if open { 1.0 - part } else { -part }).clamp(0.0, 1.0)
+/// How far open the full player stands under a finger that took it at `from`, for a view `height` tall.
+pub fn opened(swipe: Swipe, height: f32, from: f32) -> f32 {
+    (from - swipe.way.y / height.max(1.0)).clamp(0.0, 1.0)
 }
 
-/// Whether the full player is open once the finger is gone.
-pub fn stays_open(swipe: Swipe, height: f32, open: bool) -> bool {
+/// Whether the full player is open once the finger is gone: by how far it went, or for one that caught the player on its
+/// way, by where it throws or leaves it.
+pub fn stays_open(swipe: Swipe, height: f32, open: bool, from: f32) -> bool {
+    if swipe.phase != Phase::Lift {
+        return open;
+    }
+    if (0.02..=0.98).contains(&from) {
+        if swipe.speed.y.abs() >= THROWN && swipe.way.y.abs() >= THROWN_WAY {
+            return swipe.speed.y < 0.0;
+        }
+        return opened(swipe, height, from) >= 0.5;
+    }
     let way = if open { swipe.way.y } else { -swipe.way.y };
     let enough = if swipe.flick { FLICKED } else { height * 0.25 };
-    open != (swipe.phase == Phase::Lift && way >= enough)
+    open != (way >= enough)
 }
 
 /// Something on its way back to where it belongs.
 #[derive(Clone, Copy)]
 struct Spring {
     id: Id,
-    from: f32,
+    glide: Glide,
     since: f64,
     song: Option<Song>,
 }
@@ -102,28 +116,36 @@ fn springs<R>(ctx: &Context, use_it: impl FnOnce(&mut Vec<Spring>) -> R) -> R {
     ctx.data_mut(|data| use_it(data.get_temp_mut_or_default(Id::unique("touch-springs"))))
 }
 
-/// Let `id` go back from `from`. `song` is what a row's strip goes on showing meanwhile.
-pub fn let_spring(ctx: &Context, id: Id, from: f32, song: Option<Song>) {
-    let since = ctx.input(|input| input.time);
+/// Let `id` go back from `from`, on from the `speed` of the finger. `song` is what a row's strip goes on showing meanwhile.
+pub fn let_spring(ctx: &Context, id: Id, from: f32, speed: f32, song: Option<Song>) {
+    let since = glide::now(ctx);
+    let glide = Glide::thrown(from, 0.0, speed, crate::motion::seconds(ctx, SPRING_BACK), since);
     springs(ctx, |springs| {
         // Those that went out of view never ended.
         springs.retain(|spring| spring.id != id && since - spring.since < 1.0);
-        springs.push(Spring { id, from, since, song });
+        springs.push(Spring { id, glide, since, song });
     });
     ctx.request_repaint();
 }
 
+/// `id` is where it belongs, or something else moves it now.
+pub fn no_spring(ctx: &Context, id: Id) {
+    springs(ctx, |springs| springs.retain(|spring| spring.id != id));
+}
+
 /// Where `id` is on its way back.
 pub fn springing(ctx: &Context, id: Id) -> Option<(f32, Option<Song>)> {
-    let spring = springs(ctx, |springs| springs.iter().find(|spring| spring.id == id).copied())?;
-    let took = (ctx.input(|input| input.time) - spring.since) as f32;
-    let left = 1.0 - took / crate::motion::seconds(ctx, SPRING_BACK).max(0.001);
-    if left <= 0.0 {
-        springs(ctx, |springs| springs.retain(|spring| spring.id != id));
+    let now = glide::now(ctx);
+    let (at, over, song) = springs(ctx, |springs| {
+        let spring = springs.iter_mut().find(|spring| spring.id == id)?;
+        Some((spring.glide.step(now), spring.glide.over(), spring.song))
+    })?;
+    if over {
+        no_spring(ctx, id);
         return None;
     }
     ctx.request_repaint();
-    Some((spring.from * left.powi(3), spring.song))
+    Some((at, song))
 }
 
 /// The next shape drawn in `ui`: where something to [`moved`] begins.
@@ -134,12 +156,17 @@ pub fn mark(ui: &Ui) -> ShapeIdx {
 
 /// Move everything drawn in `ui`'s layer since `from`, whole pixels at a time and never out of `clip`.
 pub fn moved(ui: &Ui, clip: Rect, from: ShapeIdx, by: Vec2) {
+    moved_part(ui, clip, from, mark(ui), by);
+}
+
+/// The same for what was drawn before `to`.
+pub fn moved_part(ui: &Ui, clip: Rect, from: ShapeIdx, to: ShapeIdx, by: Vec2) {
     let scale = ui.ctx().pixels_per_point();
     let by = egui::emath::TSTransform::from_translation((by * scale).round() / scale);
     let layer = ui.layer_id();
     ui.ctx().graphics_mut(|graphics| {
         let list = graphics.entry(layer);
-        for index in from.0..list.next_idx().0 {
+        for index in from.0..to.0 {
             list.mutate_shape(ShapeIdx(index), |shape| {
                 // The clip of a cell moves along with what it holds.
                 shape.transform(by);
@@ -197,7 +224,7 @@ mod tests {
     }
 
     fn swipe(way: Vec2, flick: bool, phase: Phase) -> Swipe {
-        Swipe { way, flick, phase }
+        Swipe { way, speed: Vec2::ZERO, flick, phase }
     }
 
     #[test]
@@ -215,15 +242,31 @@ mod tests {
     fn the_player_opens_upwards_and_closes_downwards() {
         let up = swipe(vec2(0.0, -200.0), false, Phase::Lift);
         let down = swipe(vec2(0.0, 200.0), false, Phase::Lift);
-        assert_eq!((opened(up, 800.0, false), opened(down, 800.0, true)), (0.25, 0.75));
-        assert_eq!((opened(down, 800.0, false), opened(up, 800.0, true)), (0.0, 1.0));
-        assert!(stays_open(up, 800.0, false) && !stays_open(down, 800.0, true));
-        assert!(!stays_open(down, 800.0, false) && stays_open(up, 800.0, true));
+        assert_eq!((opened(up, 800.0, 0.0), opened(down, 800.0, 1.0)), (0.25, 0.75));
+        assert_eq!((opened(down, 800.0, 0.0), opened(up, 800.0, 1.0)), (0.0, 1.0));
+        let stays = |swipe, open: bool| stays_open(swipe, 800.0, open, f32::from(u8::from(open)));
+        assert!(stays(up, false) && !stays(down, true));
+        assert!(!stays(down, false) && stays(up, true));
         let short = swipe(vec2(0.0, -50.0), false, Phase::Lift);
-        assert!(!stays_open(short, 800.0, false));
-        assert!(stays_open(Swipe { flick: true, ..short }, 800.0, false));
+        assert!(!stays(short, false));
+        assert!(stays(Swipe { flick: true, ..short }, false));
         for lost in [up, down].map(|swipe| Swipe { phase: Phase::Lost, ..swipe }) {
-            assert!(stays_open(lost, 800.0, true) && !stays_open(lost, 800.0, false));
+            assert!(stays(lost, true) && !stays(lost, false));
         }
+    }
+
+    #[test]
+    fn a_finger_that_catches_the_player_on_its_way_throws_it_or_leaves_it_at_the_nearer_end() {
+        let fast = |way: f32, speed: f32| Swipe {
+            speed: vec2(0.0, speed),
+            ..swipe(vec2(0.0, way), false, Phase::Lift)
+        };
+        assert!(stays_open(fast(-60.0, -900.0), 800.0, false, 0.2), "thrown up");
+        assert!(!stays_open(fast(60.0, 900.0), 800.0, true, 0.8), "thrown down");
+        assert!(!stays_open(fast(-12.0, -900.0), 800.0, false, 0.2), "a tremble is no throw");
+        // One that took it at rest needs the distance, however fast it is.
+        assert!(!stays_open(fast(-60.0, -900.0), 800.0, false, 0.0) && stays_open(fast(60.0, 900.0), 800.0, true, 1.0));
+        assert!(stays_open(fast(-40.0, 0.0), 800.0, true, 0.6) && stays_open(fast(-40.0, 0.0), 800.0, false, 0.6));
+        assert!(!stays_open(fast(40.0, 0.0), 800.0, true, 0.4) && !stays_open(fast(40.0, 0.0), 800.0, false, 0.4));
     }
 }

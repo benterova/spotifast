@@ -27,6 +27,8 @@ const CATCH_UP: f32 = 0.5;
 const GLIDING: f32 = 50.0;
 /// A swipe that is over sooner than this, in seconds, is a flick, which needs less of a distance.
 const FLICK: f64 = 0.3;
+/// The speed of a finger is that of its last moments, in seconds.
+const RECENT: f64 = 0.09;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -64,6 +66,8 @@ struct Gesture {
     /// Where egui believes the finger is.
     told: Pos2,
     axis: Option<Axis>,
+    /// Where the finger was in the last few frames, the newest last.
+    trail: [(f64, Pos2); 6],
     /// The way still held back: a direction and a distance.
     behind: Vec2,
     left: f32,
@@ -83,6 +87,25 @@ impl Gesture {
                 self.page
             }
         })
+    }
+
+    /// Notes where the finger is in this frame.
+    fn track(&mut self) {
+        let last = self.trail.len() - 1;
+        if self.trail[last].0 < self.now {
+            self.trail.rotate_left(1);
+        }
+        self.trail[last] = (self.now, self.finger);
+    }
+
+    /// How fast the finger goes, in points a second. One that has come to rest has no speed.
+    fn speed(&self) -> Vec2 {
+        let (end, to) = self.trail[self.trail.len() - 1];
+        let start = self.trail.iter().find(|(time, _)| end - time <= RECENT || *time == self.trail[self.trail.len() - 2].0);
+        match start {
+            Some((time, from)) if end > *time && self.now - end <= RECENT => (to - *from) / (end - time) as f32,
+            _ => Vec2::ZERO,
+        }
     }
 
     /// The finger moved. Returns where egui should believe it is, or nothing while undecided.
@@ -116,6 +139,8 @@ struct Target {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Swipe {
     pub way: Vec2,
+    /// How fast the finger goes, or went when it lifted, in points a second.
+    pub speed: Vec2,
     /// Whether it was short in time. Counts once it is over.
     pub flick: bool,
     pub phase: Phase,
@@ -149,6 +174,7 @@ fn swiped(ctx: &Context, is_it: impl Fn(&Gesture) -> bool) -> Option<Swipe> {
     let gesture = tracker(ctx, |tracker| tracker.gesture).filter(|gesture| is_it(gesture))?;
     Some(Swipe {
         way: gesture.told - gesture.origin,
+        speed: gesture.speed(),
         flick: gesture.now - gesture.since < FLICK,
         phase: match (gesture.over, super::cancelled(ctx)) {
             (false, _) => Phase::Follow,
@@ -223,8 +249,8 @@ pub(super) fn note(ctx: &Context) {
                     .iter()
                     .rev()
                     .find(|target| target.rect.contains(origin) && Some(target.layer) == on_top)?;
-                // Something in it that is dragged itself, such as a slider, keeps the finger.
-                if started.is_some() && started != target.page.map(handle) {
+                // Something in it that is dragged itself, such as a slider, keeps the finger, but not the target itself.
+                if started.is_some_and(|started| started != target.id) && started != target.page.map(handle) {
                     return None;
                 }
                 let page = target.page.filter(|page| started == Some(handle(*page)));
@@ -243,6 +269,7 @@ pub(super) fn note(ctx: &Context) {
             finger: told,
             told,
             axis: None,
+            trail: [(now, origin); 6],
             behind: Vec2::ZERO,
             left: 0.0,
             stopped_glide: false,
@@ -268,6 +295,7 @@ pub fn steer(ctx: &Context, input: &mut RawInput) {
         gesture.now = time;
     }
     let mut lifted = false;
+    let mut moved = false;
     let mut cancelled = false;
     let mut events = Vec::with_capacity(input.events.len() + 3);
     // Tells egui that this is no click, without moving anything: it counts how far each step is from the press.
@@ -284,6 +312,7 @@ pub fn steer(ctx: &Context, input: &mut RawInput) {
                 ..
             } => cancelled = true,
             Event::PointerMoved(pos) if !lifted => {
+                moved = true;
                 let undecided = gesture.axis.is_none();
                 let Some(told) = gesture.moved(*pos) else {
                     continue;
@@ -313,6 +342,9 @@ pub fn steer(ctx: &Context, input: &mut RawInput) {
             _ => {}
         }
         events.push(event);
+    }
+    if moved {
+        gesture.track();
     }
     input.events = events;
     tracker(ctx, |tracker| tracker.gesture = Some(gesture));
