@@ -25,6 +25,8 @@ pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
 mod soloist;
+pub(crate) mod stage;
+mod swap;
 pub mod topbar;
 mod update;
 pub mod widgets;
@@ -93,6 +95,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
+    stage::begin(ctx);
     player_bar::show(app, ui);
     let view = ui.available_rect_before_wrap();
     let player = sheet::place(app, ctx, view.height());
@@ -104,18 +107,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if app.settings.sidebar_visible
             && !sidebar_steps_aside(crate::touch::active(ctx), ui.available_width(), right_panel)
         {
-            sidebar::show(app, ui);
+            stage::panel(app, ui, "sidebar", false, sidebar::show);
         }
         if app.show_queue_panel {
-            queue::side_panel(app, ui);
+            stage::panel(app, ui, "queue", true, queue::side_panel);
         }
         if app.show_lyrics_panel {
-            lyrics::side_panel(app, ui);
+            stage::panel(app, ui, "lyrics", true, lyrics::side_panel);
         }
         if app.show_friends_panel {
-            friends::side_panel(app, ui);
+            stage::panel(app, ui, "friends", true, friends::side_panel);
         }
         central(app, ui);
+        stage::old_panels(ui);
+        stage::flight(app, ui, view);
         app.show_lyrics_panel |= hidden;
     }
     if player > 0.0 {
@@ -126,9 +131,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     dialogs::show(app, ctx);
     update::show(app, ctx);
     widgets::drag_ghost(ctx, &app.palette, app.locale);
+    stage::menus(ctx);
+    stage::press(ctx);
     toasts(app, ctx, player_bar::height(ctx) + 16.0);
     caption_buttons(ui, &app.palette, app.locale);
     fastframe_titlebar::resize(ui);
+}
+
+/// How far open the full player stands, for the tests of the whole app.
+#[cfg(test)]
+pub(crate) fn sheet_place(ctx: &Context) -> f32 {
+    sheet::at(ctx)
 }
 
 /// Whether the library makes room for the queue, the lyrics or the friends: on a tablet held
@@ -356,6 +369,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // Countdown pages own their hero gradient. The generic artwork wash
             // otherwise leaves an unrelated color band behind the search bar.
             if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
+                let top = eased_wash(ui.ctx(), top);
                 widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -380,7 +394,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             if let Some((_, offset)) = app.restore_scroll.take().filter(|(at, _)| *at == page_key) {
                 area = area.vertical_scroll_offset(offset);
             }
-            let scroll = crate::autoscroll::show(
+            let scroll = stage::page(ui, &page_key, |ui| crate::autoscroll::show(
                 ui,
                 ("page", &page_key),
                 area,
@@ -417,7 +431,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                         keys::scroll_page(ui);
                     }
                 },
-            );
+            ));
             app.page_scroll = Some((page_key, scroll.state.clamped_offset().y));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(scrolled_id, scroll.state.clamped_offset().y));
@@ -598,6 +612,25 @@ fn header_wash(
         return Some((blend(palette.window, art, strength), palette.window));
     }
     (palette.tint.a() > 0).then_some((palette.tint, Color32::TRANSPARENT))
+}
+
+/// The wash on its way from the last page's colour to `to`. A colour that comes after none is there at once.
+fn eased_wash(ctx: &Context, to: Color32) -> Color32 {
+    use crate::motion::glide;
+    if !glide::lively(ctx) {
+        return to;
+    }
+    let id = Id::unique("page-wash");
+    let (from, goal) = ctx.data(|data| data.get_temp::<(Color32, Color32)>(id)).unwrap_or((to, to));
+    let part = glide::running(ctx, id);
+    let shown = part.map_or(goal, |part| from.lerp_to_gamma(goal, part));
+    if goal == to {
+        ctx.data_mut(|data| data.insert_temp(id, (from, goal)));
+        return shown;
+    }
+    ctx.data_mut(|data| data.insert_temp(id, (shown, to)));
+    glide::begin(ctx, id, glide::ENTER);
+    shown
 }
 
 /// Where the header's wash is painted: the top of the panel, moved up by
@@ -782,8 +815,16 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
         return;
     }
     let palette = app.palette;
+    // The newest pushes itself up from the bar, and the ones before it with it.
+    let coming = app.toasts.last().map_or(1.0, |toast| toast.created.elapsed().as_secs_f32() / TOAST_FADE_IN);
+    let below = if coming < 1.0 && crate::motion::glide::lively(ctx) {
+        ctx.request_repaint();
+        18.0 * (1.0 - coming).powi(3)
+    } else {
+        0.0
+    };
     egui::Area::new(egui::Id::unique("toasts"))
-        .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -bottom_offset))
+        .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, below - bottom_offset))
         .order(egui::Order::Tooltip)
         .interactable(false)
         // Each toast fades itself in; the area's own fade would ask for

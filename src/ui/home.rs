@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 
+use crate::motion::glide;
 use crate::api::models::{Album, Episode, PlayableItem, Playlist, Show, pick_image};
 use crate::app::App;
 use crate::i18n::gettext;
@@ -215,6 +216,8 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                 };
                 let (rect, response) =
                     ui.allocate_exact_size(vec2(tile_width, TILE_HEIGHT), Sense::click());
+                let mark = crate::touch::swipe::mark(ui);
+                let press = glide::press_of(ui.ctx(), &response);
                 if ui.is_rect_visible(rect) {
                     let hovered = ui.rect_contains_pointer(rect);
                     let fill = if hovered {
@@ -226,7 +229,7 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     let cover = Rect::from_min_size(rect.min, Vec2::splat(TILE_HEIGHT));
                     if *liked {
                         super::sidebar::liked_cover(ui, cover, 6.0);
-                    } else {
+                    } else if !super::stage::card_cover(ui.ctx(), image.as_deref(), cover, 6.0, response.clicked()) {
                         widgets::paint_cover(
                             ui,
                             &palette,
@@ -296,6 +299,7 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                             }
                         }
                     }
+                    glide::scaled(ui, mark, rect.center(), 1.0 - 0.03 * press);
                 }
                 if response.clicked() {
                     app.actions.push(Action::Open(page.clone()));

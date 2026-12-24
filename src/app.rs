@@ -2135,6 +2135,11 @@ impl App {
         &self.history[self.history_index]
     }
 
+    /// Which step of the history is on show, to tell back from forward.
+    pub(crate) fn history_step(&self) -> usize {
+        self.history_index
+    }
+
     pub fn is_connected(&self) -> bool {
         matches!(self.auth, AuthStatus::Connected { .. })
     }
@@ -17574,6 +17579,7 @@ impl App {
             crate::ui::show(self, ui);
         }
         self.apply_actions(ctx);
+        crate::ui::stage::changed(self, ctx);
         let autoscroll = self.autoscroll.finish(
             ctx,
             crate::autoscroll::enabled(self.settings.middle_click_autoscroll),
