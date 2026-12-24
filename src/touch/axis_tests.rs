@@ -1,5 +1,5 @@
 use super::*;
-use egui::{PointerButton, TouchPhase, pos2};
+use egui::{PointerButton, TouchPhase, pos2, vec2};
 
 /// A page of rows as the home page has them, 60 frames a second, with the events the window system layer sends.
 struct Screen {

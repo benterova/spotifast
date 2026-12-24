@@ -934,6 +934,8 @@ pub struct App {
     friends_generation: u64,
     pub lyrics_fullscreen: Option<bool>,
     pub lyrics_fullscreen_seen: bool,
+    /// Whether the lyrics panel was open before a finger pulled up the full player, to leave it so afterwards.
+    pub lyrics_panel_before: Option<bool>,
     lyrics_fullscreen_restoring: Option<bool>,
     lyrics_restore_maximized: bool,
     pub lyrics_backdrop: crate::images::LyricsBackdrop,
@@ -1743,6 +1745,7 @@ impl App {
             friends_generation: 0,
             lyrics_fullscreen: None,
             lyrics_fullscreen_seen: false,
+            lyrics_panel_before: None,
             lyrics_fullscreen_restoring: None,
             lyrics_restore_maximized: false,
             lyrics_backdrop: Default::default(),
@@ -14945,6 +14948,9 @@ impl App {
     fn leave_lyrics_fullscreen(&mut self, ctx: &egui::Context) {
         self.end_immersive();
         if let Some(was_fullscreen) = self.lyrics_fullscreen.take() {
+            if let Some(before) = self.lyrics_panel_before.take() {
+                self.show_lyrics_panel = before;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
             if self.lyrics_restore_maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));

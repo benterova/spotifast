@@ -7,11 +7,14 @@
 //! then egui is not told that the finger moves, so a small wobble is still a tap or a press and hold. The distance
 //! held back is given out little by little as the finger goes on, so the content catches up without a jump.
 //!
-//! Only presses that egui gave to such a row are treated this way. The mouse, the wheel, the touchpad, and a finger
-//! anywhere else are left alone.
+//! Things that can be swiped, such as a song or the bottom bar, say so with [`target`] and are treated the same: a
+//! clearly sideways movement is theirs, any other is the page's, or theirs too where there is no page ([`Swipe`]).
+//!
+//! Only presses on such a row or thing are treated this way. The mouse, the wheel, the touchpad, and a finger anywhere
+//! else are left alone.
 
 use egui::scroll_area::{ScrollAreaOutput, State};
-use egui::{Context, Event, Id, Pos2, RawInput, ScrollArea, Ui, Vec2, Vec2b, vec2};
+use egui::{Context, Event, Id, LayerId, Pos2, RawInput, Rect, ScrollArea, Ui, Vec2, Vec2b};
 
 /// How far a finger goes before its direction is judged, in points. Android waits for 8.
 pub const SLOP: f32 = 10.0;
@@ -22,6 +25,8 @@ pub const SIDEWAYS: f32 = 1.7;
 const CATCH_UP: f32 = 0.5;
 /// A touch that stops something faster than this, in points a second, only stops it: it is no tap.
 const GLIDING: f32 = 50.0;
+/// A swipe that is over sooner than this, in seconds, is a flick, which needs less of a distance.
+const FLICK: f64 = 0.3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -42,9 +47,17 @@ pub fn decide(offset: Vec2) -> Option<Axis> {
 
 #[derive(Clone, Copy)]
 struct Gesture {
-    /// The scroll areas: the row under the finger and the page around it.
+    /// The scroll areas: the row under the finger and the page around it. The row can also be a thing to swipe, and
+    /// then the page can be missing, which is [`Id::NULL`].
     row: Id,
     page: Id,
+    /// Whether the row is a thing to swipe that also takes the movement up and down.
+    sheet: bool,
+    /// What egui believes is dragged until the direction is clear.
+    dragged: Option<Id>,
+    /// When the finger came down, and when it moved or lifted last.
+    since: f64,
+    now: f64,
     /// Where the finger came down, and where it is.
     origin: Pos2,
     finger: Pos2,
@@ -89,8 +102,75 @@ impl Gesture {
     }
 }
 
+/// A thing that can be swiped, as drawn in this pass.
+#[derive(Clone, Copy)]
+struct Target {
+    id: Id,
+    rect: Rect,
+    layer: LayerId,
+    page: Option<Id>,
+    sheet: bool,
+}
+
+/// How far a finger has gone on a [`target`], once its direction is clear.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Swipe {
+    pub way: Vec2,
+    /// Whether it was short in time. Counts once it is over.
+    pub flick: bool,
+    pub phase: Phase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The finger is down.
+    Follow,
+    /// It lifted in this frame.
+    Lift,
+    /// The system took it away in this frame, so it does nothing.
+    Lost,
+}
+
+/// Say that `rect` can be swiped sideways, for one pass. A `sheet` also takes the movement up and down ([`sheet`]);
+/// anything else leaves that to the page around it. What is said last lies on top.
+pub fn target(ui: &Ui, id: Id, rect: Rect, sheet: bool) {
+    let rect = rect.intersect(ui.clip_rect());
+    if !ui.is_enabled() || !rect.is_positive() {
+        return;
+    }
+    tracker(ui.ctx(), |tracker| {
+        let page = tracker.pages.last().copied();
+        let layer = ui.layer_id();
+        tracker.targets.push(Target { id, rect, layer, page, sheet });
+    });
+}
+
+fn swiped(ctx: &Context, is_it: impl Fn(&Gesture) -> bool) -> Option<Swipe> {
+    let gesture = tracker(ctx, |tracker| tracker.gesture).filter(|gesture| is_it(gesture))?;
+    Some(Swipe {
+        way: gesture.told - gesture.origin,
+        flick: gesture.now - gesture.since < FLICK,
+        phase: match (gesture.over, super::cancelled(ctx)) {
+            (false, _) => Phase::Follow,
+            (true, false) => Phase::Lift,
+            (true, true) => Phase::Lost,
+        },
+    })
+}
+
+/// The sideways swipe on the target `id`, if there is one.
+pub fn sideways(ctx: &Context, id: Id) -> Option<Swipe> {
+    swiped(ctx, |gesture| gesture.row == id && gesture.axis == Some(Axis::Row))
+}
+
+/// The movement up or down that began on a sheet, if there is one.
+pub fn sheet(ctx: &Context) -> Option<Swipe> {
+    swiped(ctx, |gesture| gesture.sheet && gesture.axis == Some(Axis::Page))
+}
+
 #[derive(Clone, Default)]
 struct Tracker {
+    targets: Vec<Target>,
     /// Rows with more to show than fits, each with the page around it, as drawn in this pass.
     rows: Vec<(Id, Id)>,
     /// The pages being drawn, outermost first.
@@ -109,32 +189,56 @@ fn handle(area: Id) -> Id {
 
 /// Call once for each pass, before anything is drawn: notices when egui gives a finger to a row.
 pub(super) fn note(ctx: &Context) {
-    let (press, touch) = ctx.input(|input| {
+    let (press, touch, pressed, now) = ctx.input(|input| {
         let pointer = &input.pointer;
         let press = pointer
             .any_down()
             .then(|| pointer.press_origin().zip(pointer.latest_pos()))
             .flatten();
-        (press, input.any_touches())
+        (press, input.any_touches(), pointer.any_pressed(), input.time)
     });
+    let held_still = ctx.interaction_snapshot(|snapshot| snapshot.long_touched.is_some());
+    let on_top = press.and_then(|(origin, _)| ctx.layer_id_at(origin));
+    let menu = pressed && egui::Popup::is_any_open(ctx);
     let started = ctx.drag_started_id();
     let dragged = ctx.dragged_id();
     let new = tracker(ctx, |tracker| {
         let rows = std::mem::take(&mut tracker.rows);
+        let targets = std::mem::take(&mut tracker.targets);
         tracker.pages.clear();
         tracker.gesture = tracker.gesture.filter(|gesture| !gesture.over);
         if let Some(gesture) = &mut tracker.gesture {
-            let taken = gesture.axis.is_none() && dragged != Some(handle(gesture.row));
+            let taken = gesture.axis.is_none() && (dragged != gesture.dragged || held_still);
             gesture.over = press.is_none() || taken;
         }
-        let ((origin, told), started) = (press.filter(|_| touch)?, started?);
+        let (origin, told) = press.filter(|_| touch)?;
         if tracker.gesture.is_some() {
             return None;
         }
-        let (row, page) = rows.into_iter().find(|(row, _)| handle(*row) == started)?;
+        let row = started.and_then(|started| rows.into_iter().find(|(row, _)| handle(*row) == started));
+        let (row, page, sheet) = match row {
+            Some((row, page)) => (row, page, false),
+            None if pressed && !menu => {
+                let target = targets
+                    .iter()
+                    .rev()
+                    .find(|target| target.rect.contains(origin) && Some(target.layer) == on_top)?;
+                // Something in it that is dragged itself, such as a slider, keeps the finger.
+                if started.is_some() && started != target.page.map(handle) {
+                    return None;
+                }
+                let page = target.page.filter(|page| started == Some(handle(*page)));
+                (target.id, page.unwrap_or(Id::NULL), target.sheet)
+            }
+            None => return None,
+        };
         Some(Gesture {
             row,
             page,
+            sheet,
+            dragged,
+            since: now,
+            now,
             origin,
             finger: told,
             told,
@@ -160,13 +264,15 @@ pub fn steer(ctx: &Context, input: &mut RawInput) {
     else {
         return;
     };
+    if let Some(time) = input.time {
+        gesture.now = time;
+    }
     let mut lifted = false;
     let mut cancelled = false;
     let mut events = Vec::with_capacity(input.events.len() + 3);
     // Tells egui that this is no click, without moving anything: it counts how far each step is from the press.
     let no_click = |events: &mut Vec<Event>, gesture: &Gesture| {
-        events.push(Event::PointerMoved(gesture.origin + vec2(0.0, 1000.0)));
-        events.push(Event::PointerMoved(gesture.told));
+        events.extend(super::no_click(gesture.told));
     };
     if std::mem::take(&mut gesture.stopped_glide) {
         no_click(&mut events, &gesture);
@@ -184,8 +290,11 @@ pub fn steer(ctx: &Context, input: &mut RawInput) {
                 };
                 if undecided {
                     no_click(&mut events, &gesture);
-                    if gesture.axis == Some(Axis::Page) {
-                        ctx.set_dragged_id(handle(gesture.page));
+                    let moving = gesture.moving().filter(|moving| *moving != Id::NULL);
+                    if let Some(moving) = moving
+                        && ctx.dragged_id() != Some(handle(moving))
+                    {
+                        ctx.set_dragged_id(handle(moving));
                     }
                 }
                 *pos = told;

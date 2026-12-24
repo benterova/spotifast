@@ -14423,4 +14423,7 @@ mod tests {
         );
         app.backend.shutdown();
     }
+
+    #[cfg(feature = "demo")]
+    mod touch;
 }

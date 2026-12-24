@@ -10,6 +10,7 @@ use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
 use crate::model::{Action, Dialog, DragEntry, DragTrack, Page, RowContext, RowPick};
 use crate::theme::{self, Icon, Palette};
+use crate::touch::swipe::{self, Song as Swiped};
 use crate::util;
 use egui::emath::GuiRounding as _;
 use fastframe_ui::{MenuItem, MenuUi};
@@ -1944,6 +1945,7 @@ fn track_row_contents(
     }
     // Start a sidebar drag only after egui's drag threshold.
     start_row_drag(ui, app, &row, &response);
+    let slid = swipe_song(ui, app, &row, response.id, rect, ui.clip_rect()).map(|slid| (slid, swipe::mark(ui)));
     let look = row_look(ui, app, &row, rect, &response);
     paint_row_fill(ui, &palette, rect, row.picked, look.hovered, true);
     // The row highlight also shows keyboard focus. Do not add an outline
@@ -2023,7 +2025,9 @@ fn track_row_contents(
 
     // Duration.
     let duration_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.duration, row_height));
-    duration_cell(ui, &palette, &row, duration_rect);
+    if !queue_handle(ui, app, &row, response.id, duration_rect) {
+        duration_cell(ui, &palette, &row, duration_rect);
+    }
     x += cols.duration;
 
     // More.
@@ -2044,9 +2048,138 @@ fn track_row_contents(
         None
     }
     .map(|width| Rect::from_min_size(pos2(rect.left() + 8.0, rect.top()), vec2(width, row_height)));
+    if let Some((slid, from)) = slid {
+        slid.slide(ui, from);
+    }
     let pick = row_clicks(ui, app, &row, &look, &response, control);
     crate::autoscroll::row(ui, &response);
     (response, pick)
+}
+
+/// A song row that is drawn beside its place, because a finger moves it or it springs back.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slid {
+    clip: Rect,
+    by: f32,
+}
+
+impl Slid {
+    /// Moves what was drawn of the row since `from`.
+    pub fn slide(self, ui: &Ui, from: egui::layers::ShapeIdx) {
+        swipe::moved(ui, self.clip, from, vec2(self.by, 0.0));
+    }
+}
+
+/// Lets a finger swipe the song row `id` at `rect`, before the row is drawn: carries out what it does, and draws the
+/// strip that shows beside the row while it is away from its place. What is drawn of the row then has to slide, in `clip`.
+pub(crate) fn swipe_song(
+    ui: &Ui,
+    app: &mut App,
+    row: &TrackRow<'_>,
+    id: egui::Id,
+    rect: Rect,
+    clip: Rect,
+) -> Option<Slid> {
+    use crate::touch::axis::{self, Phase};
+    let ctx = ui.ctx();
+    if !crate::touch::active(ctx) {
+        return None;
+    }
+    let id = id.with("swipe");
+    let uri = row.item.uri();
+    let playable = app.row_playable(row.item);
+    let in_queue = matches!(row.context, RowContext::Queue);
+    let sides = swipe::song(swipe::Facts {
+        track: row.item.is_track(),
+        queueable: playable && app.can_queue(uri),
+        likeable: row_playable(row.item),
+        liked: app.is_saved(uri) == Some(true),
+        in_queue,
+        removable: in_queue && app.can_remove_from_queue(row.index),
+    });
+    if sides != [None, None] {
+        axis::target(ui, id, rect, false);
+    }
+    let (by, does, shown) = if let Some(finger) = axis::sideways(ctx, id) {
+        let (by, does) = swipe::follow(finger.way.x, rect.width(), sides);
+        let shown = sides[usize::from(by < 0.0)];
+        if finger.phase != Phase::Follow {
+            swipe::let_spring(ctx, id, by, shown);
+        }
+        if finger.phase == Phase::Lift
+            && let Some(does) = does
+        {
+            swiped_song(app, row, does);
+        }
+        (by, does.is_some(), shown)
+    } else {
+        let (by, shown) = swipe::springing(ctx, id)?;
+        (by, by.abs() >= swipe::far_enough(rect.width()), shown)
+    };
+    if let Some(shown) = shown {
+        swipe_strip(ui, &app.palette, rect, by, shown, does);
+    }
+    Some(Slid { clip: rect.intersect(clip), by })
+}
+
+/// What a swipe on a song does once the finger lifts.
+fn swiped_song(app: &mut App, row: &TrackRow<'_>, does: Swiped) {
+    let uri = row.item.uri().to_string();
+    match does {
+        Swiped::Queue => app.actions.push(Action::AddToQueue { uri, label: row.item.name().to_string() }),
+        Swiped::Like => {
+            // Not a toggle: a song whose state is not known yet must not lose its like.
+            app.actions.push(Action::SetSavedMany { uris: vec![uri], saved: true });
+            app.toast(gettext(app.locale, "Added to Liked Songs"));
+        }
+        Swiped::Unqueue => app.actions.push(Action::RemoveFromQueue { rows: vec![(row.index, uri)] }),
+    }
+}
+
+/// The strip beside a row that is `by` away from its place: quiet until letting go does something, then in full colour.
+fn swipe_strip(ui: &Ui, palette: &Palette, rect: Rect, by: f32, does: Swiped, enough: bool) {
+    let strip = if by > 0.0 {
+        rect.with_max_x(rect.left() + by)
+    } else {
+        rect.with_min_x(rect.right() + by)
+    };
+    let (icon, strong, on_strong) = match does {
+        Swiped::Queue => (Icon::ListEnd, palette.accent, palette.on_accent),
+        Swiped::Like => (Icon::HeartFilled, palette.accent, palette.on_accent),
+        Swiped::Unqueue => (Icon::Trash, palette.danger, Color32::WHITE),
+    };
+    let lit = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("swipe-strip-lit"),
+        enough,
+        crate::motion::seconds(ui.ctx(), 0.1),
+    );
+    ui.painter()
+        .rect_filled(strip, CornerRadius::ZERO, super::blend(palette.surface_hover, strong, lit));
+    // The icon stays in the middle of the strip, and stops where it is well in view.
+    if by.abs() >= 28.0 {
+        let inset = (by.abs() / 2.0).min(36.0);
+        let x = if by > 0.0 { strip.left() + inset } else { strip.right() - inset };
+        let cell = Rect::from_center_size(pos2(x, strip.center().y), Vec2::splat(26.0));
+        let size = if enough { 26.0 } else { 20.0 };
+        theme::paint_icon(ui, icon, cell, size, super::blend(palette.text, on_strong, lit));
+    }
+}
+
+/// The handle with which a finger moves a queued song, in place of its length. A mouse drags the whole row.
+fn queue_handle(ui: &Ui, app: &App, row: &TrackRow<'_>, id: egui::Id, cell: Rect) -> bool {
+    if !crate::touch::active(ui.ctx())
+        || !matches!(row.context, RowContext::Queue)
+        || !app.can_remove_from_queue(row.index)
+    {
+        return false;
+    }
+    let handle = ui
+        .interact(cell, id.with("move"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    set_row_drag(ui.ctx(), app, row, &handle);
+    let color = if handle.dragged() { app.palette.text } else { app.palette.secondary };
+    theme::paint_icon(ui, Icon::GripVertical, cell, 20.0, color);
+    true
 }
 
 /// How a song row draws this frame: whether it plays, waits to play or

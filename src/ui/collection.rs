@@ -1196,6 +1196,8 @@ struct DrawnRow {
     response: egui::Response,
     /// Its play control, the number cell, once drawn.
     control: Option<Rect>,
+    /// How a finger moves it.
+    slid: Option<widgets::Slid>,
 }
 
 /// The song table's rows for fastframe-ui's Table: the table senses each
@@ -1321,6 +1323,7 @@ impl SongRows<'_, '_> {
             },
             response,
             control: None,
+            slid: None,
         };
         let track_row = view.track_row(&drawn);
         // Read across the whole row, clipped as the rows are, with the
@@ -1329,6 +1332,7 @@ impl SongRows<'_, '_> {
         ui.set_clip_rect(clip);
         let shifted = rect.translate(vec2(0.0, shift));
         drawn.look = widgets::row_look(ui, self.app, &track_row, shifted, &drawn.response);
+        drawn.slid = widgets::swipe_song(ui, self.app, &track_row, drawn.response.id, shifted, view.clip);
         // The table's style paints the picked and hovered rows
         // (SongTableStyle); a row reached with the keyboard keeps the hover
         // wash the song lists give it, which the table does not know of.
@@ -1546,6 +1550,7 @@ impl fastframe_ui::TableDelegate for SongRows<'_, '_> {
         let palette = self.app.palette;
         let track_row = view.track_row(drawn);
         let look = drawn.look;
+        let slid = drawn.slid.map(|slid| (slid, crate::touch::swipe::mark(ui)));
         let menu_id = view.rows_id.with(("row-menu", drawn.track_index));
         // Each cell keeps the insets the song lists always had, from where
         // the look's padding starts its text (as the headings' do), across
@@ -1591,6 +1596,9 @@ impl fastframe_ui::TableDelegate for SongRows<'_, '_> {
                 widgets::more_button_at(ui, id, more, app, &track_row, &look, menu_id);
             }
             _ => {}
+        }
+        if let Some((slid, from)) = slid {
+            slid.slide(ui, from);
         }
     }
 }

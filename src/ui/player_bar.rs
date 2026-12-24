@@ -8,6 +8,8 @@ use crate::i18n::gettext;
 use crate::model::{Action, DragTrack, Page};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
+use crate::touch::axis::{self, Phase};
+use crate::touch::swipe;
 use crate::util;
 
 use super::widgets::{PlaylistChecks, SliderEvent, thin_slider, thin_slider_at};
@@ -101,6 +103,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 rect.top() + 0.5,
                 egui::Stroke::new(1.0, palette.outline),
             );
+            let swiped = now.as_ref().map_or(Swiped::default(), |now| {
+                swipe_track(app, ui, egui::Id::unique("player-bar-swipe"), behind, now)
+            });
             // Under a finger the seek bar takes the top of the bar, and the rest shares the row below it.
             let touch = crate::touch::active(ui.ctx());
             let whole = rect;
@@ -125,9 +130,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // egui's cross-axis centring is unreliable across nested layouts of
             // mixed heights, so each region is placed in an explicit band that
             // is sized to its content and centred on the bar's midline.
+            let mark = swipe::mark(ui);
+            let opacity = ui.opacity();
+            ui.multiply_opacity(swiped.opacity());
             now_playing_block(app, ui, left, now.as_ref());
+            ui.set_opacity(opacity);
+            if swiped.by != 0.0 {
+                let within = left.expand2(vec2(16.0, 0.0)).intersect(ui.clip_rect());
+                swipe::moved(ui, within, mark, vec2(swiped.by, 0.0));
+            }
 
-            transport(app, ui, now.as_ref(), center, whole);
+            transport(app, ui, now.as_ref(), center, whole, swiped.skip.or(armed(ui.ctx())));
 
             let band = if touch { TOUCH_BUTTON } else { 30.0 };
             let right_band =
@@ -154,6 +167,88 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ));
             }
         });
+}
+
+/// How a finger moves what is playing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Swiped {
+    pub by: f32,
+    /// What letting go now does.
+    pub skip: Option<swipe::Skip>,
+}
+
+impl Swiped {
+    /// It fades as it goes, for another song to take its place.
+    pub fn opacity(self) -> f32 {
+        1.0 - (self.by.abs() / 260.0).min(0.7)
+    }
+}
+
+type Armed = (u64, Option<swipe::Skip>);
+
+fn armed_id() -> egui::Id {
+    egui::Id::unique("player-bar-armed-skip")
+}
+
+/// Remembers what letting go of the cover does, for the bar, which is drawn before the cover.
+fn say_armed(ctx: &egui::Context, skip: Option<swipe::Skip>) {
+    let now: Armed = (ctx.cumulative_pass_nr(), skip);
+    let last = ctx.data_mut(|data| std::mem::replace(data.get_temp_mut_or_default::<Armed>(armed_id()), now));
+    if last.1 != skip {
+        ctx.request_repaint();
+    }
+}
+
+fn armed(ctx: &egui::Context) -> Option<swipe::Skip> {
+    let (pass, skip) = ctx.data(|data| data.get_temp::<Armed>(armed_id()))?;
+    skip.filter(|_| pass + 1 >= ctx.cumulative_pass_nr() && ctx.input(|input| input.any_touches()))
+}
+
+/// Lets a finger skip with a sideways swipe over `rect`, as in Spotify's own app: to the left the next song, to the
+/// right the one before. The same place opens and closes the full player with a swipe up or down (`sheet`).
+pub(crate) fn swipe_track(
+    app: &mut App,
+    ui: &egui::Ui,
+    id: egui::Id,
+    rect: Rect,
+    now: &NowPlaying,
+) -> Swiped {
+    let ctx = ui.ctx();
+    if !crate::touch::active(ctx) {
+        return Swiped::default();
+    }
+    axis::target(ui, id, rect, true);
+    let Some(finger) = axis::sideways(ctx, id) else {
+        let by = swipe::springing(ctx, id).map_or(0.0, |(by, _)| by);
+        return Swiped { by, skip: None };
+    };
+    let able = now.can_control || app.is_connected();
+    let skip = swipe::skip(finger, rect.width()).filter(|_| able);
+    let by = if able { finger.way.x } else { finger.way.x * 0.12 };
+    if finger.phase == Phase::Follow {
+        say_armed(ctx, skip);
+        return Swiped { by, skip };
+    }
+    match skip {
+        Some(skip) => {
+            if skip == swipe::Skip::Previous && app.queue_locally_reorderable() {
+                // Previous alone goes back to the start of a song that has played for some seconds. A swipe goes to
+                // the song before it.
+                app.actions.push(Action::Seek(0));
+            }
+            app.actions.push(match skip {
+                swipe::Skip::Next => Action::Next,
+                swipe::Skip::Previous => Action::Previous,
+            });
+            // The song that comes arrives from the other side.
+            swipe::let_spring(ctx, id, -by.signum() * 90.0, None);
+            Swiped { by: -by.signum() * 90.0, skip: None }
+        }
+        None => {
+            swipe::let_spring(ctx, id, by, None);
+            Swiped { by, skip: None }
+        }
+    }
 }
 
 /// Draws the chosen spectrum or waveform of the song playing on this
@@ -504,7 +599,10 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         6.0,
     );
     let song = app.now_playing_item();
-    let drag_sense = if song.is_some() {
+    // Under a finger a drag is a swipe of the bar.
+    let drag_sense = if touch {
+        Sense::click()
+    } else if song.is_some() {
         Sense::click_and_drag()
     } else {
         Sense::click()
@@ -527,9 +625,11 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         pos2(cover_rect.right() - 10.0, cover_rect.top() + 10.0),
         Vec2::splat(18.0),
     );
-    let offer_expand = art_available && !app.settings.art_expanded && app.settings.sidebar_visible;
+    let offer_expand = !touch && art_available && !app.settings.art_expanded && app.settings.sidebar_visible;
     let over_expand = offer_expand && ui.rect_contains_pointer(expand_rect);
-    if cover_response.clicked() && !over_expand {
+    if cover_response.clicked() && touch {
+        super::sheet::open(app, ui.ctx());
+    } else if cover_response.clicked() && !over_expand {
         if let Some(id) = &now.album_id {
             app.actions.push(Action::Open(Page::Album(id.clone())));
         } else if let Some(id) = &now.show_id {
@@ -789,7 +889,14 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
     ui.scope_id().with(("transport", name))
 }
 
-fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect, whole: Rect) {
+fn transport(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    region: Rect,
+    whole: Rect,
+    skip: Option<swipe::Skip>,
+) {
     let palette = app.palette;
     let touch = crate::touch::active(ui.ctx());
     // Everything here is placed with explicit rects: egui's implicit rows
@@ -869,7 +976,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         slot(widths[1]),
         Icon::SkipBackFilled,
         large,
-        dim,
+        // It lights up once letting go of a swipe does the same.
+        if skip == Some(swipe::Skip::Previous) { palette.accent } else { dim },
         palette.text,
         hidden,
         &gettext(app.locale, "Previous"),
@@ -925,7 +1033,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         slot(widths[3]),
         Icon::SkipForwardFilled,
         large,
-        dim,
+        // It lights up once letting go of a swipe does the same.
+        if skip == Some(swipe::Skip::Next) { palette.accent } else { dim },
         palette.text,
         hidden,
         &gettext(app.locale, "Next"),
@@ -1020,7 +1129,8 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         SliderEvent::Dragging(value) => app.seek_preview = Some(value),
         SliderEvent::Committed(value) => {
             app.seek_preview = None;
-            if duration > 0 {
+            // Not when the system took the finger away in the middle.
+            if duration > 0 && !crate::touch::cancelled(ui.ctx()) {
                 app.actions
                     .push(Action::Seek((value * duration as f32) as u32));
             }

@@ -496,11 +496,17 @@ pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::ToggleLyricsMilkdrop);
             }
+            // A finger pulls the view down from anywhere but the words and the queue, which scroll.
+            let touch = crate::touch::active(ui.ctx());
+            if touch {
+                crate::touch::axis::target(ui, egui::Id::unique("player-view"), rect, true);
+            }
             let top = theme::titlebar_inset(ui.ctx()) + 24.0;
             if app.now_playing().is_some() && rect.width() >= COVER_BESIDE_MIN_WIDTH {
                 with_cover(app, ui, rect, top);
                 return;
             }
+            let stacked = touch && app.now_playing().is_some() && rect.height() >= STACKED_MIN_HEIGHT;
             let width = fullscreen_content_width(rect.width());
             let region = Rect::from_min_max(
                 pos2(rect.center().x - width / 2.0, rect.top() + top),
@@ -509,7 +515,18 @@ pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
             let mut content = ui.new_child(UiBuilder::new().max_rect(region));
             fullscreen_header(app, &mut content);
             content.add_space(20.0);
-            track_heading(app, &mut content);
+            if stacked {
+                // Upright, a finger gets a cover large enough to swipe, over the words.
+                let side = (rect.width() * 0.62).min(rect.height() * 0.42);
+                let place = Rect::from_min_size(
+                    pos2(rect.center().x - side / 2.0, content.cursor().top()),
+                    vec2(side, side + 90.0),
+                );
+                big_cover(app, &mut content, place, Align::Center);
+                content.advance_cursor_after_rect(place);
+            } else {
+                track_heading(app, &mut content);
+            }
             content.add_space(16.0);
             fullscreen_contents(app, &mut content);
         });
@@ -521,6 +538,9 @@ const LYRICS_BESIDE_WIDTH: f32 = 640.0;
 /// The narrowest window that shows the cover beside the lyrics; narrower
 /// ones keep a single column with a small cover in the heading.
 const COVER_BESIDE_MIN_WIDTH: f32 = 900.0;
+
+/// The least height for a large cover over the words.
+const STACKED_MIN_HEIGHT: f32 = 560.0;
 
 /// Full screen with the cover large: beside the lyrics when there are
 /// words to follow, and alone in the middle when there are none, a calm
@@ -683,6 +703,13 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
     let side = column.width();
     let cover = Rect::from_min_size(column.min, vec2(side, side));
     let radius = 10.0;
+    let id = egui::Id::unique("player-cover-swipe");
+    let swiped = super::player_bar::swipe_track(app, ui, id, cover, &now);
+    #[cfg(test)]
+    ui.data_mut(|data| data.insert_temp(id, cover));
+    let mark = crate::touch::swipe::mark(ui);
+    let opacity = ui.opacity();
+    ui.multiply_opacity(swiped.opacity());
     ui.painter().add(
         egui::epaint::Shadow {
             offset: [0, 18],
@@ -726,6 +753,10 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
         )
         .truncate(),
     );
+    ui.set_opacity(opacity);
+    if swiped.by != 0.0 {
+        crate::touch::swipe::moved(ui, ui.clip_rect(), mark, vec2(swiped.by, 0.0));
+    }
 }
 
 fn fullscreen_content_width(viewport_width: f32) -> f32 {

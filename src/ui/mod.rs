@@ -20,6 +20,7 @@ pub mod queue;
 pub mod radio;
 pub mod search;
 pub mod settings;
+pub(crate) mod sheet;
 pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
@@ -93,9 +94,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     player_bar::show(app, ui);
-    if app.lyrics_fullscreen.is_some() {
-        lyrics::fullscreen(app, ui);
-    } else {
+    let view = ui.available_rect_before_wrap();
+    let player = sheet::place(app, ctx, view.height());
+    if player < 1.0 {
+        // Under a closing player the panel that only belongs to it does not show.
+        let hidden = app.show_lyrics_panel && app.lyrics_panel_before == Some(false);
+        app.show_lyrics_panel &= !hidden;
         let right_panel = app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel;
         if app.settings.sidebar_visible
             && !sidebar_steps_aside(crate::touch::active(ctx), ui.available_width(), right_panel)
@@ -112,6 +116,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             friends::side_panel(app, ui);
         }
         central(app, ui);
+        app.show_lyrics_panel |= hidden;
+    }
+    if player > 0.0 {
+        sheet::show(app, ui, view, player);
     }
     keep_room_for_panels(app, ctx);
     devices::popup(app, ctx);
