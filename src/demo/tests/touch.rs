@@ -10,6 +10,8 @@ struct Finger {
     time: f64,
     tree: Option<egui::accesskit::TreeUpdate>,
     repaint: std::time::Duration,
+    /// The words painted last: what, where, how strong, and where they are cut off.
+    words: Vec<(String, Pos2, f32, Rect)>,
 }
 
 const SCREENS: [Vec2; 3] = [vec2(1280.0, 800.0), vec2(800.0, 1280.0), vec2(640.0, 800.0)];
@@ -19,7 +21,7 @@ impl Finger {
         let (ctx, mut app) = accessible_app(name);
         app.backend.set_offline(true);
         apply_flags(&mut app, Some(page), show);
-        let mut finger = Self { ctx, app, size, time: 0.0, tree: None, repaint: Default::default() };
+        let mut finger = Self { ctx, app, size, time: 0.0, tree: None, repaint: Default::default(), words: vec![] };
         // The first touch says that this is a tablet.
         finger.tap(pos2(2.0, 2.0));
         finger.rest(8);
@@ -44,6 +46,16 @@ impl Finger {
             app.frame_ui(ui);
         });
         output.textures_delta.clear();
+        self.words.clear();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                // What fades out has a factor of its own, and what fades in has fainter letters.
+                let letters = text.galley.rows.iter().flat_map(|row| &row.visuals.mesh.vertices);
+                let alpha = letters.map(|vertex| vertex.color.a()).max().unwrap_or(0);
+                let strength = text.opacity_factor * alpha as f32 / 255.0;
+                self.words.push((text.galley.job.text.clone(), text.pos, strength, clipped.clip_rect));
+            }
+        }
         self.tree = output.platform_output.accesskit_update.or(self.tree.take());
         self.repaint = output.viewport_output.values().map(|view| view.repaint_delay).min().unwrap();
     }
@@ -52,6 +64,18 @@ impl Finger {
         for _ in 0..frames {
             self.frame(vec![]);
         }
+    }
+
+    /// Nothing asks for frames any more. Covers that a network brings meanwhile fade in, so it may take more than one look.
+    fn comes_to_rest(&mut self, what: &str) {
+        for _ in 0..40 {
+            self.rest(60);
+            if self.repaint > std::time::Duration::from_millis(100) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{what}: {:?} {:?}", self.repaint, self.ctx.repaint_causes());
     }
 
     fn events(phase: TouchPhase, pos: Pos2) -> Vec<Event> {
@@ -115,6 +139,20 @@ impl Finger {
     fn cover(&self) -> Pos2 {
         let rect = self.ctx.data(|data| data.get_temp::<Rect>(egui::Id::unique("player-cover-swipe")));
         rect.expect("a cover").center()
+    }
+
+    /// How far open the full player stands: its cover's way from the bar tells.
+    fn place(&self) -> f32 {
+        crate::ui::sheet_place(&self.ctx)
+    }
+
+    /// Where and how strong `words` are painted within `place`, each time that they are.
+    fn painted(&self, words: &str, place: Rect) -> Vec<(Pos2, f32)> {
+        self.words
+            .iter()
+            .filter(|(of, at, _, clip)| of == words && place.contains(*at) && clip.is_positive())
+            .map(|(_, at, opacity, _)| (*at, *opacity))
+            .collect()
     }
 
     fn toasts(&self) -> Vec<&str> {
@@ -267,6 +305,91 @@ fn the_bar_skips_sideways_and_opens_the_player_upwards() {
 }
 
 #[test]
+fn the_player_follows_the_finger_and_goes_on_without_a_jump() {
+    for (index, size) in SCREENS.into_iter().enumerate() {
+        let mut finger = Finger::new(&format!("touch-sheet-{index}"), size, "playlist:pl1", None);
+        let title = pos2(140.0, size.y - 46.0);
+        finger.pull(title, vec2(0.0, -300.0));
+        let held = finger.place();
+        assert!((0.25..0.6).contains(&held), "{size}: {held}");
+        finger.frame(Finger::events(TouchPhase::End, title - vec2(0.0, 300.0)));
+        let mut last = finger.place();
+        assert!((last - held).abs() < 0.02, "{size}: {held} {last}");
+        for _ in 0..4 {
+            finger.frame(vec![]);
+            let at = finger.place();
+            assert!(at > last && at - last < 0.25, "{size}: {last} {at}");
+            last = at;
+        }
+        // Caught on its way it stays under the finger, and goes back down with it.
+        let on_the_way = pos2(size.x / 2.0, size.y * 0.8);
+        finger.frame(Finger::events(TouchPhase::Start, on_the_way));
+        finger.frame(Finger::events(TouchPhase::Move, on_the_way + vec2(0.0, 12.0)));
+        let caught = finger.place();
+        assert!(caught > last && caught < 0.99, "{size}: {last} {caught}");
+        finger.frame(Finger::events(TouchPhase::Move, on_the_way + vec2(0.0, 12.0)));
+        finger.rest(5);
+        assert!((finger.place() - caught).abs() < 0.02, "{size}: {caught} {}", finger.place());
+        let down = vec2(0.0, 12.0 + size.y * 0.1);
+        finger.frame(Finger::events(TouchPhase::Move, on_the_way + down));
+        assert!(finger.place() < caught - 0.05, "{size}: {caught} {}", finger.place());
+        // The system takes the finger away: it goes where it was going to be.
+        finger.frame(Finger::events(TouchPhase::Cancel, on_the_way + down));
+        finger.rest(40);
+        assert_eq!(finger.place(), 0.0, "{size}");
+        finger.swipe(title, vec2(0.0, -400.0));
+        // A quick throw closes it, however short.
+        assert!(finger.app.lyrics_fullscreen.is_some(), "{size}");
+        assert_eq!(finger.place(), 1.0);
+        let cover = finger.cover();
+        finger.frame(Finger::events(TouchPhase::Start, cover));
+        for step in 1..=5 {
+            finger.frame(Finger::events(TouchPhase::Move, cover + vec2(0.0, 18.0 * step as f32)));
+        }
+        finger.frame(Finger::events(TouchPhase::End, cover + vec2(0.0, 90.0)));
+        finger.rest(30);
+        assert!(finger.app.lyrics_fullscreen.is_none(), "{size}");
+        assert_eq!(finger.place(), 0.0);
+        finger.app.backend.shutdown();
+    }
+}
+
+#[test]
+fn pages_panels_and_the_player_come_to_rest() {
+    let mut finger = Finger::new("touch-rest", SCREENS[0], "home", None);
+    finger.app.toasts.clear();
+    if let Some(remote) = &mut finger.app.remote {
+        remote.state.is_playing = false;
+    }
+    finger.app.local.playback = crate::player::Playback::Paused;
+    let quiet = |finger: &mut Finger, what: &str| {
+        assert!(finger.repaint.is_zero(), "{what} moves");
+        finger.comes_to_rest(what);
+    };
+    finger.rest(60);
+    for (what, action) in [
+        ("a page", Action::Open(Page::Playlist("pl1".into()))),
+        ("the way back", Action::Back),
+        ("the queue", Action::ToggleQueuePanel),
+        ("the queue closed", Action::ToggleQueuePanel),
+        ("the devices", Action::ToggleDevicesPopup),
+        ("the devices closed", Action::ToggleDevicesPopup),
+        ("the player", Action::SetLyricsFullscreen(true)),
+        ("the player closed", Action::SetLyricsFullscreen(false)),
+    ] {
+        finger.app.actions.push(action);
+        finger.rest(3);
+        if what == "the devices" {
+            // A wheel turns there as long as it looks for more of them.
+            finger.rest(20);
+        } else {
+            quiet(&mut finger, what);
+        }
+    }
+    finger.app.backend.shutdown();
+}
+
+#[test]
 fn nothing_is_drawn_on_after_a_gesture() {
     let mut finger = Finger::new("touch-idle", SCREENS[0], "playlist:pl1", None);
     finger.app.toasts.clear();
@@ -281,8 +404,7 @@ fn nothing_is_drawn_on_after_a_gesture() {
         finger.swipe(pos2(140.0, 754.0), way / 2.0);
         finger.swipe(pos2(140.0, 754.0), vec2(0.0, -60.0));
     }
-    finger.rest(60);
-    assert!(finger.repaint > std::time::Duration::from_millis(100), "{:?}", finger.repaint);
+    finger.comes_to_rest("a gesture");
     finger.app.backend.shutdown();
 }
 
@@ -296,4 +418,117 @@ fn a_mouse_that_a_new_window_size_moved_is_no_mouse() {
     finger.frame(vec![Event::PointerMoved(pos2(510.0, 300.0))]);
     assert!(!crate::touch::active(&finger.ctx), "somebody moves it");
     finger.app.backend.shutdown();
+}
+
+/// The heights of the row of `song` in the queue panel, frame by frame while something changes.
+fn heights(finger: &mut Finger, song: &str, frames: usize) -> Vec<f32> {
+    let panel = Rect::from_min_max(pos2(finger.size.x - 330.0, 60.0), pos2(finger.size.x, finger.size.y - 92.0));
+    let mut heights = Vec::new();
+    for _ in 0..frames {
+        finger.frame(vec![]);
+        heights.extend(finger.painted(song, panel).first().map(|(at, _)| at.y));
+    }
+    heights
+}
+
+#[test]
+fn the_queue_closes_and_opens_its_gaps_without_a_jump() {
+    let mut finger = Finger::new("touch-queue-gap", SCREENS[0], "playlist:pl1", Some("queue"));
+    seed_queued_songs(&mut finger.app);
+    finger.rest(60);
+    let start = heights(&mut finger, "Queued 2", 1)[0];
+    let row = finger.song("Queued 0").center();
+    finger.pull(row, vec2(-120.0, 0.0));
+    finger.frame(Finger::events(TouchPhase::End, row - vec2(120.0, 0.0)));
+    let way = heights(&mut finger, "Queued 2", 40);
+    let row_height = crate::theme::COMPACT_ROW_HEIGHT;
+    assert!((start - way[0]).abs() < row_height * 0.5, "it starts where it was: {start} {way:?}");
+    assert!(way.windows(2).all(|pair| pair[1] <= pair[0] && pair[0] - pair[1] < row_height * 0.5), "{way:?}");
+    assert!(way[0] - way[39] > row_height * 0.5 && way[30] == way[39], "{way:?}");
+    // One more makes room again.
+    let (_, uri) = unliked(&finger.app);
+    finger.app.actions.push(Action::AddToQueue { uri, label: "One more".into() });
+    finger.comes_to_rest("the queue");
+    finger.app.backend.shutdown();
+}
+
+#[test]
+fn a_page_fades_into_the_next_and_back() {
+    let mut finger = Finger::new("touch-page", SCREENS[0], "home", None);
+    finger.rest(30);
+    let page = Rect::from_min_max(pos2(200.0, 60.0), pos2(1280.0, 700.0));
+    let home = "Made for you";
+    assert_eq!(finger.painted(home, page).len(), 1);
+    let at = finger.painted(home, page)[0].0;
+    for back in [false, true] {
+        finger.app.actions.push(if back { Action::Back } else { Action::Open(Page::Playlist("pl1".into())) });
+        finger.frame(vec![]);
+        let mut strengths = Vec::new();
+        for _ in 0..30 {
+            finger.frame(vec![]);
+            let painted = finger.painted(home, page);
+            assert!(painted.iter().all(|(now, _)| (now.y - at.y).abs() < 1.0 && (now.x - at.x).abs() <= 37.0));
+            strengths.push(painted.first().map_or(0.0, |(_, opacity)| *opacity));
+        }
+        let order = |pair: &[f32]| if back { pair[1] >= pair[0] } else { pair[1] <= pair[0] };
+        assert!(strengths.windows(2).all(order), "{back}: {strengths:?}");
+        assert!(strengths.iter().filter(|strength| **strength > 0.02 && **strength < 0.98).count() >= 4, "{strengths:?}");
+        assert_eq!(strengths[29], if back { 1.0 } else { 0.0 });
+    }
+    assert_eq!(finger.painted(home, page), [(at, 1.0)]);
+    finger.app.backend.shutdown();
+}
+
+#[test]
+fn one_song_leaves_the_way_the_finger_sent_it_and_the_next_comes_after_it() {
+    let mut finger = Finger::new("touch-swap", SCREENS[0], "home", None);
+    finger.rest(30);
+    let bar = Rect::from_min_max(pos2(-400.0, 708.0), pos2(500.0, 800.0));
+    let old = finger.app.now_playing().unwrap().title;
+    let (rest, _) = finger.painted(&old, bar)[0];
+    let title = pos2(140.0, 754.0);
+    finger.pull(title, vec2(-120.0, 0.0));
+    let held = finger.painted(&old, bar)[0].0.x;
+    assert!(held < rest.x - 80.0);
+    finger.frame(Finger::events(TouchPhase::End, title - vec2(120.0, 0.0)));
+    finger.frame(vec![]);
+    let new = finger.app.now_playing().unwrap().title;
+    assert_ne!(new, old);
+    let mut last = f32::INFINITY;
+    for _ in 0..30 {
+        for (at, _) in finger.painted(&old, bar) {
+            assert!(at.x <= held + 2.0, "{} {held}", at.x);
+        }
+        if let Some((at, _)) = finger.painted(&new, bar).first() {
+            assert!(at.x <= last && at.x >= rest.x - 1.0, "{} {last}", at.x);
+            last = at.x;
+        }
+        finger.frame(vec![]);
+    }
+    assert_eq!(finger.painted(&new, bar), [(rest, 1.0)]);
+    assert!(finger.painted(&old, bar).is_empty());
+    finger.app.backend.shutdown();
+}
+
+#[test]
+fn a_mouse_and_less_motion_have_it_at_once() {
+    for less in [false, true] {
+        let mut finger = Finger::new(&format!("touch-still-{less}"), SCREENS[0], "home", None);
+        if less {
+            finger.app.motion.set(true);
+            crate::motion::apply(&finger.ctx, true);
+        } else {
+            finger.rest(100);
+            finger.frame(vec![Event::PointerMoved(pos2(500.0, 300.0))]);
+            finger.frame(vec![Event::PointerMoved(pos2(510.0, 300.0))]);
+            assert!(!crate::touch::active(&finger.ctx));
+        }
+        finger.rest(3);
+        let page = Rect::from_min_max(pos2(260.0, 60.0), pos2(1280.0, 700.0));
+        assert_eq!(finger.painted("Made for you", page).len(), 1);
+        finger.app.actions.push(Action::Open(Page::Playlist("pl1".into())));
+        finger.rest(2);
+        assert!(finger.painted("Made for you", page).is_empty(), "{less}");
+        finger.app.backend.shutdown();
+    }
 }
