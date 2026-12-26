@@ -1883,7 +1883,6 @@ dependencies = [
 [[package]]
 name = "fastframe-desktop"
 version = "0.19.1"
-source = "git+https://github.com/crmne/fastframe?rev=efeb8a9e03af6c82b6d2220e87515e6b378279dd#efeb8a9e03af6c82b6d2220e87515e6b378279dd"
 dependencies = [
  "zbus",
 ]
@@ -2006,7 +2005,6 @@ dependencies = [
 [[package]]
 name = "fastframe-now-playing"
 version = "0.19.1"
-source = "git+https://github.com/crmne/fastframe?rev=efeb8a9e03af6c82b6d2220e87515e6b378279dd#efeb8a9e03af6c82b6d2220e87515e6b378279dd"
 dependencies = [
  "fastframe-desktop",
  "log",
@@ -2014,6 +2012,7 @@ dependencies = [
  "souvlaki",
  "tokio",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
@@ -3885,8 +3884,6 @@ dependencies = [
 [[package]]
 name = "mpris-server"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70cf358e9a9516cc35ed40eebd56cbe80f5190a7a2b3cd0c2d358c86b879132b"
 dependencies = [
  "async-channel",
  "futures-channel",

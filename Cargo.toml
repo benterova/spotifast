@@ -329,7 +329,17 @@ opt-level = 2
 [profile.dev.package.projectm-sys]
 opt-level = 0
 
+# Our tablet build: the heart in the desktop's media controls needs an
+# interface beside MPRIS (io.github.cosmic_ext.MediaLike1). Branch
+# `like-controls` of fastframe at the same revision as above. The desktop
+# crate comes along because the other one is built from its folder.
+[patch."https://github.com/crmne/fastframe"]
+fastframe-now-playing = { path = "../fastframe-like/crates/fastframe-now-playing" }
+fastframe-desktop = { path = "../fastframe-like/crates/fastframe-desktop" }
+
 [patch.crates-io]
+# mpris-server 0.10.0 with one more method, which hands out the connection.
+mpris-server = { path = "../mpris-server-tablet" }
 # crmne/egui apps-0.38, shared with ZapFast, RekordFlash and TonePush: egui
 # 0.38.0, which ships the busy-loop fix (emilk/egui#8398), eframe running on
 # when the compositor stops sending frame callbacks (emilk/egui#8631, #266),

@@ -26,8 +26,8 @@ use crate::single_instance::ControlCommand;
 use crate::theme::{self, Palette};
 use crate::util;
 use fastframe_now_playing::{
-    Command as MediaCommand, NowPlaying as MediaControls, Playback as MediaPlayback,
-    Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
+    Command as MediaCommand, Liked as MediaLiked, NowPlaying as MediaControls,
+    Playback as MediaPlayback, Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
 };
 
 const REMOTE_POLL_ACTIVE: Duration = Duration::from_secs(4);
@@ -6969,6 +6969,7 @@ impl App {
                         })
                     }
                 }
+                MediaCommand::SetLiked { track_id, liked } => self.like_from_controls(&track_id, liked),
                 MediaCommand::Raise => Some(Action::ShowWindow),
                 MediaCommand::Quit => Some(Action::Quit),
                 _ => None,
@@ -6977,6 +6978,32 @@ impl App {
                 self.actions.push(action);
             }
         }
+    }
+
+    /// What the media controls say about the heart of the song `uri`.
+    fn controls_liked(&self, uri: &str) -> MediaLiked {
+        if util::uri_kind(uri) != Some("track") {
+            return MediaLiked::Unsupported;
+        }
+        match self.is_saved(uri) {
+            Some(true) => MediaLiked::Yes,
+            Some(false) => MediaLiked::No,
+            None => MediaLiked::Unknown,
+        }
+    }
+
+    /// The change that makes a song liked or not, for the heart in the media
+    /// controls. The controls name the song they showed, which may have ended
+    /// since, and may ask twice, so this is nothing if the song is that way
+    /// already, or if it was never known which way it is.
+    fn like_from_controls(&self, uri: &str, liked: bool) -> Option<Action> {
+        let known = self.controls_liked(uri);
+        let uris = match (known, liked) {
+            (MediaLiked::No, true) => vec![uri.to_owned()],
+            (MediaLiked::Yes, false) => self.saved_toggle_targets(uri),
+            _ => return None,
+        };
+        Some(Action::SetSavedMany { uris, saved: liked })
     }
 
     /// The downloaded file for `url`, once the art cache has it.
@@ -7077,6 +7104,7 @@ impl App {
                     RepeatMode::Track => MediaRepeat::Track,
                     RepeatMode::Context => MediaRepeat::Playlist,
                 }),
+                liked: self.controls_liked(&now.uri),
                 ..MediaState::default()
             },
             None => MediaState {
@@ -49042,6 +49070,178 @@ mod tests {
         assert!(
             matches!(app.actions.as_slice(), [Action::PlayContext { uri, offset_uri: None, offset_index: None }] if uri == "spotify:playlist:unchanged")
         );
+    }
+
+    /// The heart in the media controls names its song and says what it wants,
+    /// so neither a song change nor a repeated tap does something else.
+    #[test]
+    fn the_heart_in_the_media_controls_sets_the_song_it_names() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        let uri = "spotify:track:one";
+        assert_eq!(app.controls_liked(uri), MediaLiked::Unknown);
+        assert!(app.like_from_controls(uri, true).is_none());
+        app.set_saved_state(uri.into(), false);
+        app.set_saved_state("spotify:track:two".into(), false);
+        assert!(app.like_from_controls(uri, false).is_none());
+
+        // Both of two quick taps arrive before the first is applied.
+        for _ in 0..2 {
+            let action = app.like_from_controls(uri, true).unwrap();
+            app.actions.push(action);
+        }
+        app.apply_actions(&ctx);
+        assert_eq!(app.controls_liked(uri), MediaLiked::Yes);
+        assert_eq!(app.is_saved("spotify:track:two"), Some(false));
+        assert!(app.like_from_controls(uri, true).is_none());
+
+        // Another edition of the song is the liked one.
+        let recording = |uri: &str| Track {
+            uri: uri.into(),
+            external_ids: crate::api::models::ExternalIds {
+                isrc: Some("AAA".into()),
+            },
+            ..Default::default()
+        };
+        app.remember_track_recording(&recording(uri));
+        app.remember_track_recording(&recording("spotify:track:other"));
+        app.set_saved_state("spotify:track:other".into(), false);
+        assert_eq!(
+            app.controls_liked("spotify:track:other"),
+            MediaLiked::Yes
+        );
+        let action = app.like_from_controls("spotify:track:other", false);
+        app.apply(action.unwrap(), &ctx);
+        assert_eq!(app.controls_liked("spotify:track:other"), MediaLiked::No);
+        assert_eq!(app.controls_liked(uri), MediaLiked::No);
+
+        // Only songs have a heart there.
+        for uri in ["spotify:episode:a", "spotify:local:a:b:c:1", "", "nonsense"] {
+            app.saved.insert(uri.into(), false);
+            assert_eq!(app.controls_liked(uri), MediaLiked::Unsupported);
+            assert!(app.like_from_controls(uri, true).is_none());
+        }
+    }
+
+    /// The whole way over a real message bus, with this test in Spotify's
+    /// place: a like that is taken, and one that is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mpris_likes_on_a_private_bus() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "SPOTIFAST_LIKES_PRIVATE_BUS";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::tests::mpris_likes_on_a_private_bus",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        type Liked = (zbus::zvariant::OwnedObjectPath, String);
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.media_controls = Some(MediaControls::start(media_app(), || {}));
+        let play = |app: &mut App, uri: &str| {
+            app.local_ready = true;
+            app.local.playback = Playback::Playing;
+            app.local.track = Some(crate::player::LocalTrack {
+                uri: uri.into(),
+                title: uri.into(),
+                duration_ms: 200_000,
+                ..Default::default()
+            });
+        };
+        let client = zbus::blocking::Connection::session().unwrap();
+        let likes = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'_>>::new(&client)
+            .destination("org.mpris.MediaPlayer2.spotifast")
+            .unwrap()
+            .path("/org/mpris/MediaPlayer2")
+            .unwrap()
+            .interface("io.github.cosmic_ext.MediaLike1")
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .unwrap();
+        let wait = |app: &mut App, wanted: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.handle_media_commands();
+                app.apply_actions(&ctx);
+                app.sync_media_controls(&ctx);
+                let liked = likes.get_property::<Liked>("Liked");
+                if let Ok((track, state)) = &liked
+                    && state == wanted
+                {
+                    return track.clone();
+                }
+                assert!(Instant::now() < deadline, "{wanted}: {liked:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let answer = |app: &mut App, uri: &str, saved: bool, taken: bool| {
+            app.handle_api(ApiResponse::SavedChanged {
+                uris: vec![uri.into()],
+                saved,
+                done: usize::from(taken),
+                result: if taken {
+                    Ok(())
+                } else {
+                    Err(crate::api::ApiError::Network("refused".into()))
+                },
+            });
+        };
+        let (one, two) = ("spotify:track:one", "spotify:track:two");
+
+        wait(&mut app, "unsupported");
+        play(&mut app, one);
+        let first = wait(&mut app, "unknown");
+        app.set_saved_state(one.into(), false);
+        assert_eq!(wait(&mut app, "no"), first);
+
+        // Liked at once, and still when Spotify took it.
+        likes.call::<_, _, ()>("SetLiked", &(&first, true)).unwrap();
+        wait(&mut app, "yes");
+        answer(&mut app, one, true, true);
+        wait(&mut app, "yes");
+
+        // Refused, so the old state comes back.
+        likes.call::<_, _, ()>("SetLiked", &(&first, false)).unwrap();
+        wait(&mut app, "no");
+        answer(&mut app, one, false, false);
+        wait(&mut app, "yes");
+
+        // A call for the song before does nothing to this one.
+        app.set_saved_state(two.into(), false);
+        play(&mut app, two);
+        let second = wait(&mut app, "no");
+        assert_ne!(first, second);
+        likes.call::<_, _, ()>("SetLiked", &(&first, false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.is_saved(one) != Some(false) {
+            app.handle_media_commands();
+            app.apply_actions(&ctx);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.is_saved(two), Some(false));
+
+        let nothing = zbus::zvariant::ObjectPath::try_from("/some/track").unwrap();
+        assert!(likes.call::<_, _, ()>("SetLiked", &(&nothing, true)).is_err());
     }
 
     /// A playlist shared by invitation takes songs once Spotify's rootlist
