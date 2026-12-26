@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
+use egui::{CornerRadius, Rect, Vec2, pos2, vec2};
 
 use crate::motion::glide;
 use crate::api::models::{Album, Episode, PlayableItem, Playlist, Show, pick_image};
@@ -215,7 +215,13 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                     break;
                 };
                 let (rect, response) =
-                    ui.allocate_exact_size(vec2(tile_width, TILE_HEIGHT), Sense::click());
+                    ui.allocate_exact_size(vec2(tile_width, TILE_HEIGHT), crate::touch::row_sense(ui.ctx()));
+                if let Some(uri) = uri
+                    .as_deref()
+                    .filter(|uri| crate::util::uri_kind(uri) == Some("album"))
+                {
+                    widgets::set_album_drag(ui.ctx(), &response, uri, name, image.as_deref());
+                }
                 let mark = crate::touch::swipe::mark(ui);
                 let press = glide::press_of(ui.ctx(), &response);
                 if ui.is_rect_visible(rect) {
@@ -343,6 +349,7 @@ fn made_for_you(app: &mut App, ui: &mut egui::Ui) {
     widgets::shelf(
         ui,
         &palette,
+        app.locale,
         "made-for-you",
         &gettext(app.locale, "Made for you"),
         |ui| {
@@ -372,6 +379,7 @@ fn top_mixes(app: &mut App, ui: &mut egui::Ui) {
     widgets::shelf(
         ui,
         &palette,
+        app.locale,
         "top-mixes",
         &gettext(app.locale, "Your top mixes"),
         |ui| playlist_cards(app, ui, "home-top_mixes-menu", &playlists),
@@ -393,6 +401,7 @@ fn new_releases(app: &mut App, ui: &mut egui::Ui) {
     let open = widgets::linked_shelf(
         ui,
         &palette,
+        app.locale,
         "new-releases",
         &gettext(app.locale, "New releases"),
         |ui| {
@@ -431,6 +440,13 @@ fn release_card(app: &mut App, ui: &mut egui::Ui, album: &Album) {
         &album.name,
         &subtitle,
         widgets::CardCover::square(playing_here),
+    );
+    widgets::set_album_drag(
+        ui.ctx(),
+        &card.response,
+        &album.uri,
+        &album.name,
+        pick_image(&album.images, card_art),
     );
     if card.play {
         if context_here {
@@ -514,6 +530,7 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
             widgets::shelf(
                 ui,
                 &palette,
+                app.locale,
                 "recent",
                 &gettext(app.locale, "Recently played"),
                 |ui| widgets::skeleton_cards(ui, &palette, app.locale, 7, false),
@@ -524,6 +541,7 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
             widgets::shelf(
                 ui,
                 &palette,
+                app.locale,
                 "recent",
                 &gettext(app.locale, "Recently played"),
                 |ui| {
@@ -551,6 +569,7 @@ fn recently_played(app: &mut App, ui: &mut egui::Ui) {
     widgets::shelf(
         ui,
         &palette,
+        app.locale,
         "recent",
         &gettext(app.locale, "Recently played"),
         |ui| {
@@ -687,11 +706,19 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
     widgets::shelf(
         ui,
         &palette,
+        app.locale,
         "podcasts",
         &gettext(app.locale, "Your podcasts"),
         |ui| {
             for (show, episode, reason) in &episodes {
+                // Only the podcast's paying subscribers can play it (#1361).
+                let locked = app.is_subscriber_only(&episode.uri);
                 let subtitle = match reason {
+                    _ if locked => {
+                        // Translators: {show} is the podcast's name.
+                        gettext(app.locale, "Subscribers only • {show}")
+                            .replace("{show}", &show.name)
+                    }
                     EpisodeReason::Continue { left_ms } => {
                         // Translators: {time} is the time left in an episode, such as 12 min; {show} is the podcast's name.
                         gettext(app.locale, "{time} left • {show}")
@@ -714,7 +741,10 @@ fn podcasts(app: &mut App, ui: &mut egui::Ui) {
                         .or_else(|| pick_image(&show.images, card_art)),
                     &episode.name,
                     &subtitle,
-                    widgets::CardCover::square(false),
+                    widgets::CardCover {
+                        playable: !locked,
+                        ..widgets::CardCover::square(false)
+                    },
                 );
                 if card.play {
                     app.actions.push(Action::PlayEpisode {
@@ -749,6 +779,7 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
             widgets::shelf(
                 ui,
                 &palette,
+                app.locale,
                 "top-artists",
                 &gettext(app.locale, "Your top artists"),
                 |ui| widgets::skeleton_cards(ui, &palette, app.locale, 7, true),
@@ -759,6 +790,7 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
             widgets::shelf(
                 ui,
                 &palette,
+                app.locale,
                 "top-artists",
                 &gettext(app.locale, "Your top artists"),
                 |ui| {
@@ -774,6 +806,7 @@ fn top_artists(app: &mut App, ui: &mut egui::Ui) {
     widgets::shelf(
         ui,
         &palette,
+        app.locale,
         "top-artists",
         &gettext(app.locale, "Your top artists"),
         |ui| {
@@ -877,6 +910,7 @@ fn track_list(
                 show_album: true,
                 added_at: None,
                 added_by: None,
+                added_by_id: None,
                 show_added_by: false,
                 show_plays: false,
                 compact: false,
@@ -956,6 +990,7 @@ fn top_tracks(app: &mut App, ui: &mut egui::Ui) {
                 show_album: true,
                 added_at: None,
                 added_by: None,
+                added_by_id: None,
                 show_added_by: false,
                 show_plays: false,
                 compact: false,

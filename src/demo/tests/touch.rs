@@ -532,3 +532,41 @@ fn a_mouse_and_less_motion_have_it_at_once() {
         finger.app.backend.shutdown();
     }
 }
+
+/// Since 0.19 a mouse drags an album from its card and gets arrows over a shelf. A finger that starts on a card still
+/// moves the shelf, takes no album along and opens nothing.
+#[test]
+fn a_shelf_follows_a_finger_that_starts_on_an_album() {
+    for size in [SCREENS[0], SCREENS[1]] {
+        let mut finger = Finger::new("touch-shelf", size, "home", None);
+        let heading = |finger: &Finger| {
+            finger.words.iter().find(|(text, ..)| text == "New releases").map(|(_, at, ..)| *at)
+        };
+        for _ in 0..12 {
+            if heading(&finger).is_some_and(|at| at.y < size.y - 400.0) {
+                break;
+            }
+            finger.swipe(pos2(size.x * 0.6, size.y * 0.7), vec2(0.0, -120.0));
+            finger.rest(60);
+        }
+        let top = heading(&finger).expect("the shelf of new albums");
+        let shelf = Rect::from_min_max(pos2(top.x - 2000.0, top.y + 30.0), pos2(size.x, top.y + 290.0));
+        let places = |finger: &Finger| {
+            finger.words.iter().filter(|(_, at, ..)| shelf.contains(*at)).map(|(text, at, ..)| (text.clone(), at.x)).collect::<Vec<_>>()
+        };
+        let before = places(&finger);
+        finger.pull(pos2(top.x + 300.0, top.y + 120.0), vec2(-200.0, 5.0));
+        assert!(!egui::DragAndDrop::has_any_payload(&finger.ctx), "{size}: nothing is carried");
+        let after = places(&finger);
+        // The next shelf's heading may stand within the place as well: the furthest way is that of a card.
+        let way = before
+            .iter()
+            .filter_map(|(name, from)| after.iter().find(|(other, _)| other == name).map(|(_, to)| from - to))
+            .fold(0.0, f32::max);
+        assert!(way > 120.0, "{size}: the cards went {way} of 200, {before:?} to {after:?}");
+        finger.frame(Finger::events(TouchPhase::End, pos2(top.x + 100.0, top.y + 125.0)));
+        finger.rest(30);
+        assert_eq!(*finger.app.page(), Page::Home, "{size}: nothing is opened");
+        finger.app.backend.shutdown();
+    }
+}

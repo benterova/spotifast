@@ -32,6 +32,11 @@ use std::sync::Mutex;
 /// The version this build is.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// This is the tablet's own build. A release of the original program would replace it and lose the finger controls, so
+/// nothing looks for one, by itself or by hand. New versions are merged and installed from outside. The tests of the
+/// original update code still run it.
+pub const OWN_BUILD: bool = !cfg!(test);
+
 /// Where the release files are.
 const DOWNLOADS: &str = "https://github.com/crmne/spotifast/releases/download";
 

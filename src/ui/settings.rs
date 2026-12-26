@@ -1345,6 +1345,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 theme_buttons_width,
                 |ui| {
                     ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        // The setting row lays its control out with no
+                        // vertical spacing, so the buttons would touch the
+                        // menu above them: keep them as far below it as
+                        // they are apart.
+                        let gap = 6.0;
+                        ui.spacing_mut().item_spacing.y = gap;
                         let selected = app
                             .settings
                             .custom_theme
@@ -1396,7 +1402,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         // The guide to writing a theme sits beside the folder
                         // it goes in, and above it when both do not fit.
                         let (guide, folder) = (&theme_guide, &themes_folder);
-                        let gap = 6.0;
                         let mut buttons = |ui: &mut egui::Ui| {
                             if theme::soft_button(ui, &palette, Some(Icon::Globe), guide, false)
                                 .clicked()
@@ -1424,7 +1429,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 buttons(ui);
                             });
                         } else {
-                            ui.spacing_mut().item_spacing.y = gap;
                             buttons(ui);
                         }
                     });
@@ -2467,7 +2471,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         ),
     ];
-    if section_matches(&needle, &updates, &update_rows) {
+    if !crate::updates::OWN_BUILD && section_matches(&needle, &updates, &update_rows) {
         any_visible = true;
         section(ui, &palette, &updates, |ui| {
             filtered_row(ui, &palette, &needle, &updates, &update_rows[0], |ui| {
@@ -2546,8 +2550,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     &check_for_updates
                 };
-                if theme::soft_button(ui, &palette, Some(Icon::Refresh), check_label, false)
-                    .clicked()
+                if !crate::updates::OWN_BUILD
+                    && theme::soft_button(ui, &palette, Some(Icon::Refresh), check_label, false)
+                        .clicked()
                     && !app.update_checking
                 {
                     app.actions.push(Action::CheckForUpdates);

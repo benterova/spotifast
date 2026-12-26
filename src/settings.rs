@@ -1906,6 +1906,10 @@ pub struct SessionState {
     pub repeat: String,
     /// Each table's chosen sort, by encoded page, restored at start.
     pub sorts: Vec<(String, crate::model::TableSort)>,
+    /// In the file only: the tables sorted by artist, and whether upwards. Versions before 0.19 do not know that sort
+    /// and would forget the whole session over it, so it stands apart from `sorts` there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artist_sorts: Vec<(String, bool)>,
     /// Last window inner size, to restore on next launch. Logical pixels
     /// (points at zoom 1) since fastframe-shell's `Geometry`; earlier
     /// versions saved points at the interface zoom, the same at zoom 1.
@@ -1962,15 +1966,29 @@ pub struct WindowMode {
 
 impl SessionState {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut session: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let column = crate::model::SortColumn::Artist;
+        let apart = std::mem::take(&mut session.artist_sorts).into_iter();
+        session
+            .sorts
+            .extend(apart.map(|(page, ascending)| (page, crate::model::TableSort { column, ascending })));
+        session
     }
 
     /// The session as its file holds it.
     pub fn encode(&self) -> Option<String> {
-        serde_json::to_string(self)
+        let mut session = self.clone();
+        session.sorts.retain(|(page, sort)| {
+            let apart = sort.column == crate::model::SortColumn::Artist;
+            if apart {
+                session.artist_sorts.push((page.clone(), sort.ascending));
+            }
+            !apart
+        });
+        serde_json::to_string(&session)
             .map_err(|error| log::warn!("unable to encode session: {error}"))
             .ok()
     }
@@ -1989,6 +2007,23 @@ impl SessionState {
 mod session_tests {
     use super::{CachedRootlist, SessionState, SoloistOnboarding};
     use crate::player::RootlistEntry;
+
+    /// Going back to 0.18 after sorting by artist must not lose the session: the file holds no sort it does not know.
+    #[test]
+    fn a_sort_by_artist_is_kept_apart_for_older_versions() {
+        use crate::model::{SortColumn, TableSort};
+        let sort = |column| TableSort { column, ascending: false };
+        let session = SessionState {
+            sorts: vec![("liked".into(), sort(SortColumn::Album)), ("playlist:a".into(), sort(SortColumn::Artist))],
+            ..Default::default()
+        };
+        let text = session.encode().unwrap();
+        assert!(!text.contains("\"Artist\""), "{text}");
+        let file = std::env::temp_dir().join(format!("session-artist-{}.json", rand::random::<u64>()));
+        std::fs::write(&file, &text).unwrap();
+        assert_eq!(SessionState::load(&file).sorts, session.sorts);
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn soloist_output_volume_restores_without_changing_old_sessions() {
