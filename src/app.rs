@@ -1003,6 +1003,8 @@ pub struct App {
 
     pub saved: HashMap<String, bool>,
     saved_pending: HashSet<String>,
+    /// The song that the media controls last asked about.
+    controls_asked: Option<String>,
     /// Spotify may expose one recording under several market-specific track
     /// URIs. Map those URIs to the recording identity returned by the API.
     track_recordings: HashMap<String, String>,
@@ -1858,6 +1860,7 @@ impl App {
             history_index: 0,
             saved: HashMap::new(),
             saved_pending: HashSet::new(),
+            controls_asked: None,
             track_recordings: HashMap::new(),
             recording_uris: HashMap::new(),
             playlist_availability: HashMap::new(),
@@ -4747,6 +4750,7 @@ impl App {
         self.confirmed_ep_albums.clear();
         self.saved.clear();
         self.saved_pending.clear();
+        self.controls_asked = None;
         self.track_recordings.clear();
         self.recording_uris.clear();
         self.playlist_availability.clear();
@@ -7065,7 +7069,25 @@ impl App {
         self.taskbar_hiding_supported || self.windows_controls_visible()
     }
 
+    /// Asks once whether the current song is liked, if nothing did. A song
+    /// remembered from the last run is current without having started.
+    fn ask_for_controls(&mut self) {
+        if self.user.is_none() {
+            return;
+        }
+        let Some(now) = self.now_playing() else {
+            return;
+        };
+        if self.controls_asked.as_ref() != Some(&now.uri)
+            && self.controls_liked(&now.uri) == MediaLiked::Unknown
+        {
+            self.controls_asked = Some(now.uri.clone());
+            self.request_contains(vec![now.uri]);
+        }
+    }
+
     fn sync_media_controls(&mut self, ctx: &egui::Context) {
+        self.ask_for_controls();
         let art_file = self
             .now_playing()
             .and_then(|now| now.art_url)
@@ -49070,6 +49092,43 @@ mod tests {
         assert!(
             matches!(app.actions.as_slice(), [Action::PlayContext { uri, offset_uri: None, offset_index: None }] if uri == "spotify:playlist:unchanged")
         );
+    }
+
+    /// A song remembered from the last run is shown before it plays, and its
+    /// details come after the sign-in, so nothing else asks about it.
+    #[test]
+    fn the_media_controls_ask_once_about_a_remembered_song() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let uri = "spotify:track:one";
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.resume_track = Some(uri.into());
+        app.track_cache.insert(
+            "one".into(),
+            Track {
+                uri: uri.into(),
+                name: "One".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.now_playing().unwrap().uri, uri);
+        app.ask_for_controls();
+        assert!(app.saved_pending.contains(uri));
+        // No answer is not asked for again with every frame.
+        app.handle_api(ApiResponse::Contains {
+            uris: vec![uri.into()],
+            result: Err(crate::api::ApiError::Network("away".into())),
+        });
+        app.ask_for_controls();
+        assert!(app.saved_pending.is_empty());
+        app.handle_api(ApiResponse::Contains {
+            uris: vec![uri.into()],
+            result: Ok(vec![true]),
+        });
+        assert_eq!(app.controls_liked(uri), MediaLiked::Yes);
     }
 
     /// The heart in the media controls names its song and says what it wants,
