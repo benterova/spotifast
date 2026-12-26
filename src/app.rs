@@ -49155,7 +49155,31 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = headless_app();
         app.backend.set_offline(true);
+        // A desktop asks as soon as the name is there, before all is set up.
+        let (answered, answers) = std::sync::mpsc::channel();
+        for _ in 0..8 {
+            let answered = answered.clone();
+            std::thread::spawn(move || {
+                let bus = zbus::blocking::Connection::session().unwrap();
+                while bus
+                    .call_method(
+                        Some("org.mpris.MediaPlayer2.spotifast"),
+                        "/org/mpris/MediaPlayer2",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "GetAll",
+                        &"org.mpris.MediaPlayer2.Player",
+                    )
+                    .is_err()
+                {}
+                let _ = answered.send(());
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
         app.media_controls = Some(MediaControls::start(media_app(), || {}));
+        for _ in 0..8 {
+            let answer = answers.recv_timeout(Duration::from_secs(5));
+            answer.expect("early questions are answered");
+        }
         let play = |app: &mut App, uri: &str| {
             app.local_ready = true;
             app.local.playback = Playback::Playing;
