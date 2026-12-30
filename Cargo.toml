@@ -334,12 +334,12 @@ opt-level = 0
 # `like-controls` of fastframe at the same revision as above. The desktop
 # crate comes along because the other one is built from its folder.
 [patch."https://github.com/crmne/fastframe"]
-fastframe-now-playing = { path = "../fastframe-like/crates/fastframe-now-playing" }
-fastframe-desktop = { path = "../fastframe-like/crates/fastframe-desktop" }
+fastframe-now-playing = { git = "https://github.com/benterova/fastframe", branch = "eyahos" }
+fastframe-desktop = { git = "https://github.com/benterova/fastframe", branch = "eyahos" }
 
 [patch.crates-io]
 # mpris-server 0.10.0 with one more method, which hands out the connection.
-mpris-server = { path = "../mpris-server-tablet" }
+mpris-server = { git = "https://github.com/benterova/mpris-server", branch = "eyahos" }
 # crmne/egui apps-0.38, shared with ZapFast, RekordFlash and TonePush: egui
 # 0.38.0, which ships the busy-loop fix (emilk/egui#8398), eframe running on
 # when the compositor stops sending frame callbacks (emilk/egui#8631, #266),
